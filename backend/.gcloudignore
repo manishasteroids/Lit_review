@@ -1,0 +1,23 @@
+# Files NOT uploaded by `gcloud run deploy --source .` (run from backend/).
+# Without this file gcloud uploads everything here, including the local
+# .env (secrets), the local SQLite databases and the virtualenv.
+.gcloudignore
+.git
+.gitignore
+
+# secrets: production values live in Cloud Run's environment variables
+.env
+.env.*
+!.env.example
+
+# local data and caches
+*.db
+*.sqlite
+*.sqlite3
+data/
+_to_delete/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+tests/
