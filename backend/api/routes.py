@@ -1195,7 +1195,11 @@ def quick_ask(body: QuickAskBody, user_id: str = Depends(require_user)):
 
     if body.scope == "projects":
         from core.project_search import search_user_projects
-        hits = search_user_projects(user_id, search_q, limit=6)
+        try:
+            hits = search_user_projects(user_id, search_q, limit=6)
+        except Exception as e:  # noqa: BLE001 -- answer without project context rather than crash
+            log.warning("quick-ask project search failed: %r", e)
+            hits = []
         if hits:
             lines = [f"- [{h['project_name']}] {h['title']}: {h['snippet']}" for h in hits if h.get("snippet") or h["type"] == "project"]
             if lines:
@@ -1218,8 +1222,13 @@ def quick_ask(body: QuickAskBody, user_id: str = Depends(require_user)):
         if web_text:
             context_blocks.append("Web search findings:\n" + web_text)
 
-    model = settings.quick_ask_model if body.scope == "projects" else (settings.gemini_model or "gemini-2.5-flash")
-    llm = LLMClient(api_key=body.api_key, model=model, run_id=None, stage="quick_ask")
+    # "Ask my projects" answers on an open-weight model via OpenRouter. If that
+    # key isn't configured, answer on Gemini instead -- same context, no crash.
+    gemini_default = settings.gemini_model or "gemini-2.5-flash"
+    if body.scope == "projects" and settings.openrouter_api_key:
+        model = settings.quick_ask_model
+    else:
+        model = gemini_default
     system = PRODUCT_SYSTEM_PROMPT
     if context_blocks:
         system += "\n\n" + "\n\n".join(context_blocks)
@@ -1230,12 +1239,17 @@ def quick_ask(body: QuickAskBody, user_id: str = Depends(require_user)):
         user_text = (f"Earlier in this conversation:\n{earlier}\n\n"
                      f"The user's follow-up (answer this, using the conversation above for context):\n{q}")
     try:
+        llm = LLMClient(api_key=body.api_key, model=model, run_id=None, stage="quick_ask")
         answer = llm.call(user_text=user_text, system=system, max_tokens=700)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
+        log.warning("quick-ask failed (model=%s): %r", model, e)
         raise HTTPException(502, f"Couldn't get an answer: {e}")
 
-    from core.quick_ask_history import record_quick_ask
-    record_quick_ask(user_id, body.scope, q, answer, sources)
+    try:
+        from core.quick_ask_history import record_quick_ask
+        record_quick_ask(user_id, body.scope, q, answer, sources)
+    except Exception as e:  # noqa: BLE001 -- history is a nicety, never worth losing the answer
+        log.warning("quick-ask history save failed: %r", e)
 
     return {"answer": answer, "model": model, "sources": sources}
 
