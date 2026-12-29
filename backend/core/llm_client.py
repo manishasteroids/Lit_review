@@ -55,12 +55,15 @@ def _build_gemini_client():
     from google import genai
     try:
         from google.genai import types as _gt
+        # api_version is pinned to v1beta: the stable "v1" endpoint rejects
+        # system instructions ("Developer instruction is not enabled for api
+        # version v1"), and newer SDK releases can default to it.
         return genai.Client(
             api_key=settings.gemini_api_key,
-            http_options=_gt.HttpOptions(timeout=30_000),
+            http_options=_gt.HttpOptions(timeout=30_000, api_version="v1beta"),
         )
     except Exception:
-        return genai.Client(api_key=settings.gemini_api_key)
+        return genai.Client(api_key=settings.gemini_api_key, http_options={"api_version": "v1beta"})
 
 
 class LLMClient:

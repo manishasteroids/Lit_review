@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { api } from "../api/client.js";
 import { FollowingSettings } from "./WatchList.jsx";
+import { supabase } from "../supabase.js";
 
 /**
  * Account dialog with three tabs:
@@ -60,6 +61,13 @@ export default function ProfileModal({ user, tab = "profile", onClose }) {
     try {
       const saved = await api.saveProfile(form);
       setForm((f) => ({ ...f, ...clean(saved) }));
+      // The sidebar and avatar read the name from the sign-in account, not from
+      // this profile record, so keep the two in step. The new name then shows
+      // everywhere straight away (the auth listener refreshes the session).
+      const name = (saved?.display_name || form.display_name || "").trim();
+      if (supabase && name && name !== authName) {
+        try { await supabase.auth.updateUser({ data: { full_name: name } }); } catch { /* profile is saved either way */ }
+      }
       setMsg({ ok: true, text: "Profile saved." });
     } catch (err) {
       setMsg({ ok: false, text: err.message || "Could not save." });
