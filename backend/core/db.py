@@ -47,20 +47,93 @@ if _ENGINE == "postgres":
             self._cur.execute(sql, params)
             return self._cur  # RealDictCursor: has fetchone/fetchall/rowcount
 
+    import logging as _logging
+    from psycopg2 import pool as _pgpool
+
+    def _with_security_defaults(url: str) -> str:
+        """Force TLS (and sane timeouts) unless the URL already says otherwise.
+        Data in transit to Supabase must never be plaintext."""
+        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+        parts = urlsplit(url)
+        q = dict(parse_qsl(parts.query))
+        host = (parts.hostname or "").lower()
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            q.setdefault("sslmode", "require")
+        q.setdefault("connect_timeout", "10")
+        q.setdefault("application_name", "sift-api")
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment))
+
+    _PG_URL = _with_security_defaults(_DATABASE_URL)
+    _POOL_MAX = int(os.environ.get("DB_POOL_MAX", "5"))
+    _pool = _pgpool.ThreadedConnectionPool(
+        1, max(1, _POOL_MAX), _PG_URL, cursor_factory=psycopg2.extras.RealDictCursor
+    ) if os.environ.get("DB_POOL_DISABLE") != "1" else None
+
+    def _checkout():
+        """A live connection from the pool (or a fresh one if pooling is off).
+        Connections can go stale (pooler/idle timeouts), so probe before use."""
+        if _pool is None:
+            return psycopg2.connect(_PG_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+        for _ in range(3):
+            conn = _pool.getconn()
+            try:
+                if conn.closed:
+                    raise psycopg2.OperationalError("closed")
+                with conn.cursor() as c:
+                    c.execute("SELECT 1")
+                conn.rollback()
+                return conn
+            except Exception:
+                try:
+                    _pool.putconn(conn, close=True)
+                except Exception:
+                    pass
+        return psycopg2.connect(_PG_URL, cursor_factory=psycopg2.extras.RealDictCursor)
+
+    def _release(conn, broken: bool = False):
+        if _pool is None:
+            conn.close()
+            return
+        try:
+            _pool.putconn(conn, close=broken or bool(conn.closed))
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     @contextmanager
     def _conn():
-        conn = psycopg2.connect(
-            _DATABASE_URL, cursor_factory=psycopg2.extras.RealDictCursor
-        )
+        conn = _checkout()
+        broken = False
         try:
             with conn.cursor() as cur:
                 yield _Cursor(cur)
             conn.commit()
-        except Exception:
-            conn.rollback()
+        except Exception as e:
+            broken = isinstance(e, (psycopg2.OperationalError, psycopg2.InterfaceError))
+            try:
+                conn.rollback()
+            except Exception:
+                broken = True
             raise
         finally:
-            conn.close()
+            _release(conn, broken)
+
+    def harden_postgres() -> None:
+        """Defense in depth: enable Row Level Security on every table in the app
+        schema. The app role owns the tables so it is unaffected, but if any API
+        role (anon / authenticated) were ever granted access, RLS with no
+        policies still returns nothing. Never fatal."""
+        try:
+            with _conn() as conn:
+                rows = conn.execute(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = current_schema()"
+                ).fetchall()
+                for r in rows:
+                    conn.execute(f'ALTER TABLE "{r["tablename"]}" ENABLE ROW LEVEL SECURITY')
+        except Exception as e:  # pragma: no cover
+            _logging.getLogger("sift.db").warning("RLS hardening skipped: %s", e)
 
     def _row_to_dict(row) -> dict:
         return dict(row)  # RealDictRow -> plain dict
@@ -87,6 +160,9 @@ else:
     def _row_to_dict(row) -> dict:
         return dict(row)
 
+    def harden_postgres() -> None:
+        """No-op for SQLite."""
+
 
 def _add_column(conn, table: str, col: str, coltype: str) -> None:
     """Add a column if missing, in an engine-safe way.
@@ -108,7 +184,8 @@ def _existing_columns(conn, table: str) -> set:
     """Return the set of column names on a table, engine-agnostic."""
     if _ENGINE == "postgres":
         rows = conn.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_name = %s",
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name = %s AND table_schema = current_schema()",
             (table,),
         ).fetchall()
         return {r["column_name"] for r in rows}
@@ -178,6 +255,7 @@ def init_db() -> None:
     init_manuscript_tables()
     from core.billing import init_billing_table
     init_billing_table()
+    harden_postgres()
 
 
 # ── Write ───────────────────────────────────────────────────────────────────

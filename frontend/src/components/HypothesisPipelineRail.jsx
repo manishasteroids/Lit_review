@@ -1,5 +1,5 @@
 import React from "react";
-import { FileText, FlaskConical, Brain, Search, ListOrdered, Sparkles, BarChart3, Check, RotateCw } from "./icons.jsx";
+import { FileText, FlaskConical, Brain, Search, ListOrdered, Sparkles, BarChart3, Check, RotateCw, Layers } from "./icons.jsx";
 
 // Mirrors backend/hypothesis_agent/pipeline.py's stages, in order ("Refine"
 // sits between the Critic and the novelty check: hypotheses scoring under
@@ -20,6 +20,7 @@ import { FileText, FlaskConical, Brain, Search, ListOrdered, Sparkles, BarChart3
 const STAGES = [
   { key: "fetch", label: "Literature Package", sub: "Reads Sift's extractions + synthesis", icon: FileText, kind: "entry" },
   { key: "designer", label: "Experiment Designer", sub: "Generates hypotheses", icon: FlaskConical, kind: "step" },
+  { key: "diversity", label: "Diversity pass", sub: "Merges near-duplicates, keeps distinct directions", icon: Layers, kind: "step" },
   { key: "critic", label: "Hypothesis Critic", sub: "Scores & critiques", icon: Brain, kind: "step" },
   { key: "refine", label: "Refine", sub: "Rewrites weak hypotheses, then re-scores", icon: RotateCw, kind: "step" },
   { key: "novelty", label: "Novelty check", sub: "Live search for prior art, per hypothesis", icon: Search, kind: "step" },

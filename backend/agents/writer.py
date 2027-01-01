@@ -128,8 +128,18 @@ class WriterAgent(Agent):
         extractions_by_idx: dict[int, dict],
         synthesis: dict,
         deep: bool = False,
+        themes: dict | None = None,
     ) -> dict:
         cite_num = {p["idx"]: i + 1 for i, p in enumerate(ordered_papers)}
+        # Researcher-approved theme structure -> [(name, description, [cite numbers])],
+        # in the researcher's order, skipping themes that ended up with no included paper.
+        theme_groups = []
+        if themes and themes.get("themes"):
+            assign = themes.get("assignments") or {}
+            for t in themes["themes"]:
+                nums = [cite_num[p["idx"]] for p in ordered_papers if assign.get(str(p["idx"])) == t["name"]]
+                if nums:
+                    theme_groups.append((t["name"], t.get("description") or "", nums))
         corpus_lines = []
         for p in ordered_papers:
             e = extractions_by_idx.get(p["idx"], {})
@@ -172,6 +182,24 @@ class WriterAgent(Agent):
 
         specs = DEEP_SECTION_SPECS if deep else SECTION_SPECS
         system = DEEP_SYSTEM if deep else SYSTEM
+        if theme_groups:
+            outline = "\n".join(
+                f"{i + 1}. {n}" + (f" - {d}" if d else "") + f" (papers: {', '.join(f'[{c}]' for c in nums)})"
+                for i, (n, d, nums) in enumerate(theme_groups))
+            base_outline = (
+                "\nThe researcher organised the sources into these themes; structure the review "
+                "around them, in this order:\n" + outline + "\n")
+            # Appended to the shared corpus so every section (abstract, intro, ...) sees it.
+            base += base_outline
+            cache = base if len(base) > 4000 else None
+            themed = (
+                "Write the THEMATIC SYNTHESIS as ONE paragraph per theme, in exactly the order "
+                "of the researcher's themes above (allow 2 paragraphs for a theme with many "
+                "papers). Begin each paragraph by naming the theme in a natural sentence, cite "
+                "that theme's papers heavily as [n], and state agreement and disagreement within "
+                "it. Finish with one short paragraph on how the themes relate to each other."
+            )
+            specs = [(k, themed if k == "synthesis" else v) for k, v in specs]
 
         def call_section(key: str, prompt: str) -> str:
             # The title is one short line — don't spend a big budget on it.

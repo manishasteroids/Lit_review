@@ -18,8 +18,71 @@ import json
 from agents.base import Agent
 
 
+KINDS = ("auto", "conceptual", "empirical", "computational")
+
+
+def kind_guidance(kind: str | None, constraints: str | None = None) -> str:
+    """Text appended to the designer's prompt so the hypotheses fit the kind of
+    research the person actually does. Without it every topic was forced into a
+    quantitative experiment (ODE simulations for a philosophy question)."""
+    kind = kind if kind in KINDS else "auto"
+    parts = []
+    if kind == "conceptual":
+        parts.append(
+            "HYPOTHESIS KIND = conceptual / argument-based. Each hypothesis is a clear, arguable claim "
+            "that scholars could support or challenge by analysis - NOT a lab or simulation experiment. "
+            "`setup` = how the claim would be examined (close reading of named sources, comparative "
+            "analysis of positions, a worked case or thought experiment, a historical or textual test, "
+            "or an expert survey). `variables` = what is compared (independent) and what outcome would "
+            "support or undercut the claim (dependent). `metrics` = qualitative criteria such as "
+            "coverage of cases, internal consistency, explanatory power. Describe the examination in "
+            "terms of reasoning and sources a scholar would actually read. Do NOT name algorithms, "
+            "topic models, embeddings, similarity scores, software or statistical tests, and no "
+            "equations, simulations or datasets, even if some of the papers use them.")
+    elif kind == "empirical":
+        parts.append(
+            "HYPOTHESIS KIND = empirical. Each hypothesis is tested by collecting or analysing real "
+            "data (a study, survey, measurement or an existing named dataset). State the data, the "
+            "comparison and the outcome measure plainly.")
+    elif kind == "computational":
+        parts.append(
+            "HYPOTHESIS KIND = computational. Each hypothesis is tested by a model or simulation. "
+            "Name the platform or method, the parameters varied and the outcome measured.")
+    else:
+        parts.append(
+            "HYPOTHESIS KIND = auto. Choose the kind that fits this topic's field. For philosophy, "
+            "humanities, theory or other non-quantitative topics write conceptual, argument-based "
+            "hypotheses; for clinical, social or experimental science write empirical ones; use "
+            "computational designs only when the papers themselves are computational. Never force "
+            "equations or simulations onto a topic whose papers are not quantitative.")
+    if constraints and constraints.strip():
+        parts.append(
+            "RESEARCHER'S CONSTRAINTS (hard limits - every hypothesis must respect them): "
+            + constraints.strip()[:600])
+    return " ".join(parts)
+
+
 class ExperimentDesignerAgent(Agent):
     name = "experiment_designer"
+
+    # Shared writing rules. The raw output used to read like a methods appendix:
+    # 60-word hypotheses, "idx 25, 44" scattered through the prose, reviewer-speak
+    # ("the revision addresses..."). Researchers read the hypothesis first, so it
+    # has to make sense to a smart reader outside this sub-field.
+    READABILITY = (
+        "WRITING RULES (important - a busy researcher reads this first): "
+        "(1) `hypothesis` is ONE plain sentence of at most 35 words: 'If we do X, we expect Y.' "
+        "Name concrete things; no stacked clauses, no jargon where a common word works, and no "
+        "paper numbers. "
+        "(2) `summary` is 2 short sentences in everyday language: what we would test, and what "
+        "result would confirm or refute it. Define any technical term in a few words. No numbers "
+        "like 'idx 5', no abbreviations without spelling them out once. "
+        "(3) `rationale` is 1-2 plain sentences on the gap this addresses. Do NOT write 'idx' or "
+        "paper numbers in any prose; the source papers go ONLY in the from_idx fields. "
+        "(4) Never mention revisions, critiques, reviewers or earlier drafts - write every field as "
+        "if it were the first and only version. "
+        "(5) Keep setup, variables and metrics short and concrete (one line each)."
+    )
 
     SYSTEM = (
         "You are an experiment-design agent for a research assistant. "
@@ -48,9 +111,12 @@ class ExperimentDesignerAgent(Agent):
         "(name the bridging concept). Do not force a bridge into the plan if none of "
         "them actually fit the topic — an irrelevant bridge is worse than none. "
         "Produce AT MOST 2 hypotheses, each concise. Keep every string short. "
+        + READABILITY + " "
+        +
         'Respond ONLY with JSON (no markdown): {"domain":"<inferred domain>",'
         '"hypotheses":[{'
         '"hypothesis":"one falsifiable sentence",'
+        '"summary":"2 plain-language sentences",'
         '"rationale":"<=20 words tying it to a specific gap",'
         '"approaches":[{"name":"short name","from_idx":<paper idx or null>,'
         '"evidenced":<true if drawn from a paper, false if your own proposal>}],'
@@ -78,8 +144,9 @@ class ExperimentDesignerAgent(Agent):
         "baseline must trace to a real paper idx from the list given, or be "
         "explicitly marked evidenced:false as your own proposal. Never invent "
         "a benchmark, dataset, or citation. "
+        + READABILITY + " "
         'Respond ONLY with the revised hypothesis JSON (no markdown, no '
-        'surrounding object): {"hypothesis":"...","rationale":"...",'
+        'surrounding object): {"hypothesis":"...","summary":"...","rationale":"...",'
         '"approaches":[{"name":"...","from_idx":<idx or null>,"evidenced":bool}],'
         '"setup":"...","variables":{"independent":"...","dependent":"...",'
         '"controlled":"..."},"metrics":[{"name":"...","unit":"...","target":"..."}],'
@@ -88,7 +155,7 @@ class ExperimentDesignerAgent(Agent):
     )
 
     def refine(self, topic: str, hypothesis: dict, critique: dict,
-               extractions: list[dict]) -> dict:
+               extractions: list[dict], guidance: str = "") -> dict:
         """Revise a single weak hypothesis given its critique. Returns the
         revised hypothesis dict (same shape as one entry in `hypotheses`),
         or the original hypothesis unchanged if the call fails — a failed
@@ -104,6 +171,7 @@ class ExperimentDesignerAgent(Agent):
                     f"Current hypothesis:\n{json.dumps(hypothesis)}\n\n"
                     f"Critique to address:\n{json.dumps(critique)}\n\n"
                     f"Papers (cite by idx):\n{json.dumps(compact)}"
+                    + (f"\n\n{guidance}" if guidance else "")
                 ),
                 system=self.REFINE_SYSTEM,
                 max_tokens=1600,
@@ -127,9 +195,10 @@ class ExperimentDesignerAgent(Agent):
         "never defend without a concrete counter-reason. Stay grounded: any "
         "approach/baseline must trace to a real paper idx or be marked "
         "evidenced:false. Never invent a benchmark, dataset, or citation. "
+        + READABILITY + " "
         'Respond ONLY with JSON (no markdown): {"stance":"revised" or '
         '"defended","response":"2-3 sentences directly addressing their '
-        'objection","hypothesis":{"hypothesis":"...","rationale":"...",'
+        'objection","hypothesis":{"hypothesis":"...","summary":"...","rationale":"...",'
         '"approaches":[{"name":"...","from_idx":<idx or null>,"evidenced":bool}],'
         '"setup":"...","variables":{"independent":"...","dependent":"...",'
         '"controlled":"..."},"metrics":[{"name":"...","unit":"...","target":"..."}],'
@@ -173,7 +242,8 @@ class ExperimentDesignerAgent(Agent):
                     "hypothesis": hypothesis}
 
     def run(self, topic: str, synthesis: dict, extractions: list[dict],
-            kg_bridges: list[dict] | None = None, max_hypotheses: int = 2) -> dict:
+            kg_bridges: list[dict] | None = None, max_hypotheses: int = 2,
+            kind: str | None = None, constraints: str | None = None) -> dict:
         # Give the model the gaps/tensions (what to target) plus a compact view
         # of each paper (what to build on / cite), keyed by idx — same compaction
         # the synthesizer uses, so the citation idxs line up across stages.
@@ -200,6 +270,8 @@ class ExperimentDesignerAgent(Agent):
                 "shared bridging concept — see system prompt):\n"
                 f"{json.dumps(kg_bridges)}"
             )
+        if kind is not None or constraints:
+            user_text += "\n\n" + kind_guidance(kind, constraints)
         # Methods (the Sift-embedded panel) always calls this with the default
         # max_hypotheses=2 -- that behavior is unchanged. The standalone
         # Hypothesis Agent tool (hypothesis_agent/pipeline.py) is the only

@@ -67,6 +67,7 @@ def get_run(run_id: str, user_id: str):
         experiment_iterations=d.get("experimentIterations") or [],
         experiment_debate=d.get("experimentDebate") or {},
         experiment_kg_bridges=d.get("experimentKgBridges") or [],
+        themes=d.get("themes"),
     )
     RUNS[run_id] = run
     return run
@@ -93,10 +94,48 @@ class QuickAskBody(BaseModel):
     # Earlier turns of the same Home-page conversation, oldest first:
     # [{"question": ..., "answer": ...}] -- lets a follow-up ("and for robotics?") be understood.
     history: list[dict] | None = None
+    # Optional screenshots/photos: [{"media_type": "image/png", "data": "<base64>"}].
+    # Not stored; only used for this one answer. See _clean_images().
+    images: list[dict] | None = None
+
+
+_IMG_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+_MAX_IMAGES = 4
+_MAX_IMG_BYTES = 4_000_000   # decoded; the browser downsizes well below this
+
+
+def _clean_images(images) -> list[dict]:
+    """Validate user-attached images and return Anthropic-style image blocks."""
+    import base64 as _b64
+    import binascii as _bin
+    out = []
+    for im in (images or [])[:_MAX_IMAGES]:
+        if not isinstance(im, dict):
+            continue
+        mt = str(im.get("media_type") or "").lower()
+        data = str(im.get("data") or "")
+        if mt not in _IMG_TYPES or not data:
+            raise HTTPException(400, "Attach PNG, JPEG, WebP or GIF images only.")
+        try:
+            raw = _b64.b64decode(data, validate=True)
+        except (_bin.Error, ValueError):
+            raise HTTPException(400, "An attached image could not be read.")
+        if len(raw) > _MAX_IMG_BYTES:
+            raise HTTPException(413, "An attached image is too large (4 MB max each).")
+        out.append({"type": "image", "source": {"type": "base64", "media_type": mt, "data": data}})
+    return out
 
 
 class FilterBody(BaseModel):
     approved_indices: list[int]
+
+
+class RefineSearchBody(BaseModel):
+    instruction: str = ""
+    undo: bool = False
+    api_key: str | None = None
+    model: str | None = None
+    mode: str | None = None
  
  
 class SynthesizeBody(BaseModel):
@@ -306,6 +345,31 @@ def filter_papers(run_id: str, body: FilterBody, user_id: str = Depends(require_
     return {"run_id": run.run_id, "approved_count": len(run.approved_papers), "stage": run.stage}
  
  
+@router.post("/runs/{run_id}/refine_search")
+def refine_search(run_id: str, body: RefineSearchBody, user_id: str = Depends(require_user)):
+    """Filter-stage follow-up: refine the prompt itself and the paper list in one go
+    (or undo the last refinement). Only valid before the papers are approved."""
+    run = get_run(run_id, user_id)
+    if run.stage not in ("filter",):
+        raise HTTPException(400, "The list can only be refined before you start the review.")
+    if body.undo:
+        out = SiftPipeline().undo_refine_search(run)
+        if not out:
+            raise HTTPException(400, "Nothing to undo.")
+        return {**out, "idx_map": None, "dropped": [], "added": 0, "undone": True}
+    instruction = (body.instruction or "").strip()
+    if len(instruction) < 3:
+        raise HTTPException(400, "Tell me what to change, e.g. \"focus on battery electrolytes\".")
+    pipeline = SiftPipeline(api_key=body.api_key, model=body.model,
+                            mode=_plan_mode(user_id, run.mode or body.mode))
+    try:
+        return pipeline.refine_search(run, instruction[:800])
+    except Exception as e:  # noqa: BLE001
+        if run.prev_search:   # nothing was applied; leave the old list as it was
+            pipeline.undo_refine_search(run)
+        raise HTTPException(502, f"Couldn't refine the search: {e}")
+
+
 def _persist_done(run, user_id, notes=None, side=None):
     """Save a run in its 'done' state (post-synthesis / post-write)."""
     pipeline = SiftPipeline()
@@ -334,13 +398,127 @@ def _persist_done(run, user_id, notes=None, side=None):
             "papers": run.papers, "approved": approved_map,
             "extractions": run.extractions, "synth": run.synthesis,
             "sections": run.sections, "sideModules": side, "notes": notes or {},
-            "mode": run.mode,
+            "mode": run.mode, "themes": run.themes,
             "experimentPlan": run.experiment_plan, "experimentCritique": run.experiment_critique,
             "experimentIterations": run.experiment_iterations, "experimentDebate": run.experiment_debate,
             "experimentKgBridges": run.experiment_kg_bridges,
         },
     )
     return side
+
+
+class ThemesBody(BaseModel):
+    included_indices: list[int] | None = None
+    instruction: str | None = None
+    regroup: bool = False
+    api_key: str | None = None
+    model: str | None = None
+    mode: str | None = None
+
+
+class ThemesSaveBody(BaseModel):
+    themes: list[dict]
+    assignments: dict
+
+
+class RefineSourcesBody(BaseModel):
+    instruction: str
+    included_indices: list[int]
+    api_key: str | None = None
+    model: str | None = None
+    mode: str | None = None
+
+
+def _persist_themes(run, user_id) -> None:
+    """Merge just the themes into the saved session (best-effort), like
+    _persist_experiments does for the experiment state."""
+    try:
+        existing = get_session(run.run_id, user_id)
+        if not existing:
+            return
+        data = dict(existing["data"])
+        data["themes"] = run.themes
+        save_session(
+            session_id=run.run_id, topic=run.topic, stage=existing.get("stage") or run.stage,
+            paper_count=existing.get("paper_count") or 0, user_id=user_id, data=data,
+            created_at=existing.get("created_at"),
+        )
+    except Exception:  # noqa: BLE001
+        import traceback; traceback.print_exc()
+
+
+def _included_papers(run, indices):
+    if indices is None:
+        return list(run.approved_papers)
+    inc = set(indices)
+    return [p for p in run.papers if p.get("idx") in inc]
+
+
+@router.post("/runs/{run_id}/themes")
+def make_themes(run_id: str, body: ThemesBody, user_id: str = Depends(require_user)):
+    """(Re)generate the theme grouping for the included papers. With an
+    `instruction` ("split Hindu philosophy into Vedanta and Samkhya") the existing
+    themes are revised; without one it regroups from scratch."""
+    run = get_run(run_id, user_id)
+    pipeline = SiftPipeline(api_key=body.api_key, model=body.model,
+                            mode=_plan_mode(user_id, run.mode or body.mode))
+    if body.included_indices is not None:
+        run.approved_papers = _included_papers(run, body.included_indices)
+    if not run.approved_papers:
+        raise HTTPException(400, "Include at least one source before grouping into themes.")
+    before = run.themes
+    try:
+        pipeline.classify_themes(run, regroup=body.regroup or not (before or {}).get("themes"),
+                                 instruction=(body.instruction or "").strip() or None)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Theme grouping failed: {e}")
+    if run.themes is before and (body.instruction or body.regroup):
+        raise HTTPException(502, "Theme grouping didn't return a usable result. Please try again.")
+    _persist_themes(run, user_id)
+    return {"themes": run.themes}
+
+
+@router.put("/runs/{run_id}/themes")
+def save_themes(run_id: str, body: ThemesSaveBody, user_id: str = Depends(require_user)):
+    """Save the researcher's manual edits (rename / add / delete themes, move papers)."""
+    run = get_run(run_id, user_id)
+    names, themes = set(), []
+    for t in body.themes[:12]:
+        name = str((t or {}).get("name") or "").strip()[:80]
+        if not name or name.lower() in names:
+            continue
+        names.add(name.lower())
+        themes.append({"name": name, "description": str((t or {}).get("description") or "").strip()[:300]})
+    if not themes:
+        raise HTTPException(400, "Keep at least one theme.")
+    canon = {t["name"].lower(): t["name"] for t in themes}
+    valid_idx = {str(p.get("idx")) for p in run.papers}
+    assignments = {}
+    for k, v in (body.assignments or {}).items():
+        if str(k) in valid_idx and str(v or "").strip().lower() in canon:
+            assignments[str(k)] = canon[str(v).strip().lower()]
+    run.themes = {"themes": themes, "assignments": assignments}
+    _persist_themes(run, user_id)
+    return {"themes": run.themes}
+
+
+@router.post("/runs/{run_id}/refine_sources")
+def refine_sources(run_id: str, body: RefineSourcesBody, user_id: str = Depends(require_user)):
+    """Follow-up prompt on the source list. Returns a PROPOSAL (papers to remove,
+    new candidates to add) - nothing changes until the researcher confirms in the UI,
+    which then uses the normal remove / add_paper flows."""
+    run = get_run(run_id, user_id)
+    instruction = (body.instruction or "").strip()
+    if len(instruction) < 3:
+        raise HTTPException(400, "Tell me how to adjust the list, e.g. \"drop anything before 2010\".")
+    pipeline = SiftPipeline(api_key=body.api_key, model=body.model,
+                            mode=_plan_mode(user_id, run.mode or body.mode))
+    try:
+        proposal = pipeline.propose_source_changes(run, instruction, body.included_indices)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"Couldn't refine the sources: {e}")
+    proposal["add"] = [p for p in proposal["add"] if p.get("title") and not _is_duplicate(run, p)][:15]
+    return proposal
 
 
 def _persist_experiments(run, user_id) -> None:
@@ -387,8 +565,8 @@ def synthesize(run_id: str, body: SynthesizeBody, user_id: str = Depends(require
     side = _persist_done(run, user_id, notes=body.notes)
     return {"run_id": run.run_id, "extractions": run.extractions,
             "synthesis": run.synthesis, "side_modules": side, "stage": run.stage,
-            "extract_stats": run.extract_stats}
-    
+            "extract_stats": run.extract_stats, "themes": run.themes}
+
 @router.post("/runs/{run_id}/synthesize/stream")
 async def synthesize_stream(run_id: str, body: SynthesizeBody, user_id: str = Depends(require_user)):
     """SSE version of /synthesize — streams a 'progress' event as each batch of
@@ -410,7 +588,7 @@ async def synthesize_stream(run_id: str, body: SynthesizeBody, user_id: str = De
                 "type": "done", "run_id": run.run_id,
                 "extractions": run.extractions, "synthesis": run.synthesis,
                 "side_modules": side, "stage": run.stage,
-                "extract_stats": run.extract_stats,
+                "extract_stats": run.extract_stats, "themes": run.themes,
             })
         except Exception as e:  # noqa: BLE001
             await queue.put({"type": "error", "message": str(e)})
@@ -932,7 +1110,7 @@ def reanalyze(run_id: str, body: ReanalyzeBody, user_id: str = Depends(require_u
     side = _persist_done(run, user_id, notes=body.notes)
     return {"run_id": run.run_id, "extractions": run.extractions,
             "synthesis": run.synthesis, "sections": run.sections,
-            "side_modules": side, "stage": run.stage}
+            "side_modules": side, "stage": run.stage, "themes": run.themes}
  
  
 @router.post("/runs/{run_id}/evaluate")
@@ -1180,9 +1358,11 @@ def quick_ask(body: QuickAskBody, user_id: str = Depends(require_user)):
     q = (body.question or "").strip()
     if not q:
         raise HTTPException(400, "Question is required.")
+    image_blocks = _clean_images(body.images)
 
     context_blocks = []
     sources = []
+    web_used = False
 
     # A follow-up is only meaningful with what came before it. Keep the last
     # few turns (trimmed) and search with the previous question alongside the
@@ -1220,12 +1400,15 @@ def quick_ask(body: QuickAskBody, user_id: str = Depends(require_user)):
 
         web_text = _quick_ask_web_leg(search_q)
         if web_text:
+            web_used = True
             context_blocks.append("Web search findings:\n" + web_text)
 
     # "Ask my projects" answers on an open-weight model via OpenRouter. If that
     # key isn't configured, answer on Gemini instead -- same context, no crash.
     gemini_default = settings.gemini_model or "gemini-2.5-flash"
-    if body.scope == "projects" and settings.openrouter_api_key:
+    # The OpenRouter open-weight model is text-only here, so a question with
+    # images always goes to Gemini (multimodal).
+    if body.scope == "projects" and settings.openrouter_api_key and not image_blocks:
         model = settings.quick_ask_model
     else:
         model = gemini_default
@@ -1240,18 +1423,57 @@ def quick_ask(body: QuickAskBody, user_id: str = Depends(require_user)):
                      f"The user's follow-up (answer this, using the conversation above for context):\n{q}")
     try:
         llm = LLMClient(api_key=body.api_key, model=model, run_id=None, stage="quick_ask")
-        answer = llm.call(user_text=user_text, system=system, max_tokens=700)
+        if image_blocks:
+            answer = llm.call(
+                user_text=user_text, system=system, max_tokens=900,
+                content=[{"type": "text", "text": user_text}, *image_blocks])
+        else:
+            answer = llm.call(user_text=user_text, system=system, max_tokens=700)
     except Exception as e:  # noqa: BLE001
         log.warning("quick-ask failed (model=%s): %r", model, e)
         raise HTTPException(502, f"Couldn't get an answer: {e}")
 
     try:
         from core.quick_ask_history import record_quick_ask
-        record_quick_ask(user_id, body.scope, q, answer, sources)
+        # Images are never stored; the history just notes that some were attached.
+        hist_q = q + (f" [+{len(image_blocks)} image{'s' if len(image_blocks) != 1 else ''}]" if image_blocks else "")
+        record_quick_ask(user_id, body.scope, hist_q, answer, sources)
     except Exception as e:  # noqa: BLE001 -- history is a nicety, never worth losing the answer
         log.warning("quick-ask history save failed: %r", e)
 
-    return {"answer": answer, "model": model, "sources": sources}
+    return {"answer": answer, "model": model, "sources": sources, "web_used": web_used}
+
+
+class DescribeImagesBody(BaseModel):
+    images: list[dict]
+    context: str | None = None   # the user's question, to focus the transcription
+    api_key: str | None = None
+
+
+@router.post("/images/describe")
+def describe_images(body: DescribeImagesBody, user_id: str = Depends(require_user)):
+    """Turn attached screenshots into text so they can be added to a Literature
+    Review prompt (the review pipeline itself is text-only). Nothing is stored."""
+    blocks = _clean_images(body.images)
+    if not blocks:
+        raise HTTPException(400, "No images attached.")
+    ctx = (body.context or "").strip()[:500]
+    instruction = (
+        "These images were attached to a research question"
+        + (f' ("{ctx}")' if ctx else "")
+        + ". Transcribe all readable text, equations, table values, axis labels and legends, and "
+          "describe what each figure/diagram/screenshot shows, in plain text. Be factual and concise "
+          "(under 250 words total). Do not answer the question."
+    )
+    try:
+        llm = LLMClient(api_key=body.api_key, model=settings.gemini_model or "gemini-2.5-flash",
+                        run_id=None, stage="image_describe")
+        text = llm.call(user_text=instruction, max_tokens=700,
+                        content=[{"type": "text", "text": instruction}, *blocks])
+    except Exception as e:  # noqa: BLE001
+        log.warning("image describe failed: %r", e)
+        raise HTTPException(502, f"Couldn't read the image(s): {e}")
+    return {"text": (text or "").strip()}
 
 
 @router.get("/quick-ask/history")
@@ -1414,9 +1636,10 @@ def get_run_state(run_id: str, user_id: str = Depends(require_user)):
         "experiment_iterations": run.experiment_iterations,
         "experiment_debate": run.experiment_debate,
         "experiment_kg_bridges": run.experiment_kg_bridges,
+        "themes": run.themes,
     }
- 
- 
+
+
 # ── Session history endpoints (no LLM) ───────────────────────────────────
  
 @router.get("/sessions")

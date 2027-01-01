@@ -4,6 +4,7 @@ import { useConfirm } from "./ConfirmModal.jsx";
 import MathText from "./MathText.jsx";
 import { api } from "../api/client.js";
 import { Plus, Trash2, RotateCw, Download } from "./icons.jsx";
+import { ThemesPanel, RefinePanel } from "./SourceTools.jsx";
 
 function ExportPapersButtons({ runId, included, count = 0 }) {
   const [busy, setBusy] = useState(null);
@@ -35,10 +36,35 @@ function ExportPapersButtons({ runId, included, count = 0 }) {
   );
 }
  
+// Long cells (abstracts, findings...) show ~4 lines with a "Show more" toggle so
+// one paper doesn't take over the whole table. `forceOpen` = the Expand-all switch.
+const CLAMP_CHARS = 320;
+function ExpandableText({ text, forceOpen }) {
+  const [open, setOpen] = useState(false);
+  const long = String(text).length > CLAMP_CHARS;
+  const expanded = !long || open || forceOpen;
+  return (
+    <div>
+      <div style={expanded ? undefined : {
+        display: "-webkit-box", WebkitLineClamp: 4, WebkitBoxOrient: "vertical", overflow: "hidden",
+      }}>
+        <MathText text={text} />
+      </div>
+      {long && !forceOpen && (
+        <button type="button" className="pt-chat-btn" style={{ marginTop: 4 }}
+          onClick={() => setOpen((o) => !o)}>
+          {open ? "Show less" : "Show more"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 const COLUMNS = [
   { key: "paper", label: "Paper", always: true, width: 300 },
   // "Excerpt" shows the paper's abstract straight from the source (free — no
   // extraction needed). Internal key stays `abstract` (that's the paper field).
+  { key: "theme", label: "Theme", width: 210, themed: true },   // only offered once themes exist
   { key: "abstract", label: "Excerpt", fromPaper: true, width: 380 },
   { key: "contribution", label: "Contribution", width: 240 },
   { key: "method", label: "Method", width: 200 },
@@ -48,7 +74,7 @@ const COLUMNS = [
   { key: "relevance", label: "Relevance", width: 240 },
 ];
 // Show only Paper + Abstract by default; the rest are opt-in via the toggles.
-const DEFAULT_ON = ["paper", "abstract"];
+const DEFAULT_ON = ["paper", "abstract", "theme"];
  
 const ACCENT = "#6d5ef6";
 const badge = (bg, fg) => ({
@@ -66,6 +92,7 @@ export default function SourcesView({
   papers = [], included = {}, scope,
   analysisStale = false, busy = false,
   onRemove, onAdd, onUpload, onReanalyze, onGenerate, hasReview = false,
+  themes = null, onThemes,
 }) {
   const extByIdx = {};
   (extractions || []).forEach((e) => (extByIdx[e.idx] = e));
@@ -79,9 +106,40 @@ export default function SourcesView({
   const [readPaper, setReadPaper] = useState(null);
   const [selected, setSelected] = useState(new Set());
   const [showAdd, setShowAdd] = useState(false);
+  const [expandAll, setExpandAll] = useState(false);
   const [adding, setAdding] = useState(false);
   const [confirmAsync, confirmModal] = useConfirm();
- 
+  const [themeFilter, setThemeFilter] = useState(null);
+  const [groupBy, setGroupBy] = useState(false);
+
+  const hasThemes = !!(themes?.themes?.length);
+  const themeOf = (idx) => themes?.assignments?.[String(idx)] || "";
+  const themeOrder = (themes?.themes || []).map((t) => t.name);
+  // Table rows: keep each paper's citation number, then optionally filter to one
+  // theme and/or group by theme (headers carry the theme name + count).
+  let rows = citeOrder.map((p, i) => ({ p, num: i + 1 }));
+  if (hasThemes && themeFilter) rows = rows.filter((r) => themeOf(r.p.idx) === themeFilter);
+  if (hasThemes && groupBy) {
+    const rank = (r) => { const k = themeOrder.indexOf(themeOf(r.p.idx)); return k < 0 ? 999 : k; };
+    rows = [...rows].sort((a, b) => rank(a) - rank(b) || a.num - b.num);
+    const counts = {};
+    rows.forEach((r) => { const t = themeOf(r.p.idx) || "No theme yet"; counts[t] = (counts[t] || 0) + 1; });
+    let prev = null;
+    rows = rows.map((r) => {
+      const t = themeOf(r.p.idx) || "No theme yet";
+      const head = t !== prev ? { name: t, count: counts[t],
+        desc: (themes.themes.find((x) => x.name === t) || {}).description || "" } : null;
+      prev = t;
+      return { ...r, head };
+    });
+  }
+  function moveToTheme(idx, name) {
+    if (!onThemes) return;
+    const next = { themes: themes.themes, assignments: { ...themes.assignments, [String(idx)]: name } };
+    onThemes(next);
+    api.saveThemes(runId, next.themes, next.assignments).catch(() => {});
+  }
+
   const editable = typeof onRemove === "function";  // Sources editing wired from App
   const citeNumOf = (idx) => citeOrder.findIndex((p) => p.idx === idx) + 1;
  
@@ -95,7 +153,8 @@ export default function SourcesView({
       next.has(key) ? next.delete(key) : next.add(key);
       return next;
     });
-  const shownCols = COLUMNS.filter((c) => c.always || visible.has(c.key));
+  const availCols = COLUMNS.filter((c) => !c.themed || hasThemes);
+  const shownCols = availCols.filter((c) => c.always || visible.has(c.key));
  
   const allIdx = citeOrder.map((p) => p.idx);
   const allSelected = allIdx.length > 0 && allIdx.every((i) => selected.has(i));
@@ -191,6 +250,19 @@ export default function SourcesView({
         </div>
       )}
  
+      {/* ── Refine the list + themes ────────────────────────── */}
+      {editable && (
+        <RefinePanel runId={runId} citeOrder={citeOrder} includedIndices={allIdx}
+          apiKey={apiKey} model={model} busy={busy || adding}
+          onRemove={onRemove} onAdd={onAdd} />
+      )}
+      {editable && onThemes && (
+        <ThemesPanel runId={runId} themes={themes} citeOrder={citeOrder} includedIndices={allIdx}
+          apiKey={apiKey} model={model} busy={busy || adding} onThemes={onThemes}
+          filter={themeFilter} setFilter={setThemeFilter} groupBy={groupBy} setGroupBy={setGroupBy}
+          confirmAsync={confirmAsync} />
+      )}
+
       {/* ── Column picker ───────────────────────────────────── */}
       {st && (
         <div style={{
@@ -212,13 +284,18 @@ export default function SourcesView({
       )}
       <div className="col-picker">
         <span className="eyebrow" style={{ marginRight: 4 }}>Columns</span>
-        {COLUMNS.map((c) => (
+        {availCols.map((c) => (
           <button key={c.key} disabled={c.always}
             className={"col-chip" + (c.always || visible.has(c.key) ? " on" : "")}
             onClick={() => !c.always && toggleCol(c.key)}>
             {c.label}
           </button>
         ))}
+        <button className="col-chip" style={{ marginLeft: "auto" }}
+          onClick={() => setExpandAll((v) => !v)}
+          title="Show the full text of every long cell, or collapse them to a few lines">
+          {expandAll ? "Collapse all" : "Expand all"}
+        </button>
       </div>
  
       {/* ── Table ───────────────────────────────────────────── */}
@@ -238,18 +315,28 @@ export default function SourcesView({
             </tr>
           </thead>
           <tbody>
-            {citeOrder.map((p, i) => {
+            {rows.map(({ p, num, head }) => {
               const e = extByIdx[p.idx] || {};
               const hasExt = Object.keys(e).length > 0;
               return (
-                <tr key={p.idx} style={selected.has(p.idx) ? { background: "var(--indigo-soft)" } : null}>
+                <React.Fragment key={p.idx}>
+                {head && (
+                  <tr>
+                    <td colSpan={shownCols.length + (editable ? 3 : 1)}
+                      style={{ background: "var(--panel2, #eef0f4)", fontWeight: 600, fontSize: 13, padding: "8px 12px" }}>
+                      {head.name} <span className="muted tiny">· {head.count} paper{head.count === 1 ? "" : "s"}</span>
+                      {head.desc && <span className="muted tiny" style={{ fontWeight: 400 }}> — {head.desc}</span>}
+                    </td>
+                  </tr>
+                )}
+                <tr style={selected.has(p.idx) ? { background: "var(--indigo-soft)" } : null}>
                   {editable && (
                     <td style={{ textAlign: "center" }}>
                       <input type="checkbox" checked={selected.has(p.idx)}
                         onChange={() => toggleSel(p.idx)} />
                     </td>
                   )}
-                  <td className="pt-num"><span className="cite">[{i + 1}]</span></td>
+                  <td className="pt-num"><span className="cite">[{num}]</span></td>
                   {editable && (
                     <td>
                       {p.added
@@ -286,6 +373,21 @@ export default function SourcesView({
                         </td>
                       );
                     }
+                    if (c.key === "theme") {
+                      const cur = themeOf(p.idx);
+                      return (
+                        <td key={c.key}>
+                          {editable && onThemes ? (
+                            <select value={cur} onChange={(ev) => moveToTheme(p.idx, ev.target.value)}
+                              style={{ width: "100%", minWidth: 190, fontSize: 12, background: "var(--ink)", color: "var(--txt)",
+                                border: "1px solid var(--line)", borderRadius: 6, padding: "3px 4px" }}>
+                              {!cur && <option value="">— none yet —</option>}
+                              {themeOrder.map((n) => <option key={n} value={n}>{n}</option>)}
+                            </select>
+                          ) : <span className="pill theme">{cur || "—"}</span>}
+                        </td>
+                      );
+                    }
                     // abstract (and excerpt) render as wide text; abstract is
                     // read from the paper, other columns from the extraction.
                     // Abstracts (and text derived from them) often carry inline
@@ -294,11 +396,14 @@ export default function SourcesView({
                     const value = c.fromPaper ? p[c.key] : e[c.key];
                     return (
                       <td key={c.key} className={c.key === "abstract" || c.key === "excerpt" ? "pt-excerpt" : ""}>
-                        {value ? <MathText text={value} /> : <span className="pt-na">n/a</span>}
+                        {value
+                          ? <ExpandableText text={value} forceOpen={expandAll} />
+                          : <span className="pt-na">n/a</span>}
                       </td>
                     );
                   })}
                 </tr>
+                </React.Fragment>
               );
             })}
           </tbody>

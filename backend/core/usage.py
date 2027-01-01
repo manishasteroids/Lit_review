@@ -11,7 +11,7 @@ sees always matches what actually went over the wire.
 from datetime import datetime, timezone
 from typing import Optional
 
-from core.db import _conn, _PH, _AUTO_ID, _existing_columns
+from core.db import _conn, _PH, _AUTO_ID, _existing_columns, _ENGINE
 from core.pricing import cost_usd, tier_of, PRICES_EFFECTIVE, IMAGE_MODEL, IMAGE_PRICE_USD
 
 
@@ -162,9 +162,19 @@ def get_usage_trend(user_id: str, days: int = 30, tz_offset_min: int = 0) -> dic
     """
     shift = -int(tz_offset_min)              # local = utc - offset
     tz_mod = f"{shift:+d} minutes"           # e.g. "-480 minutes" (PST), "+330 minutes" (IST)
+    # Local-time shifting differs by engine: SQLite datetime(x, '-480 minutes')
+    # vs Postgres (timestamptz AT TIME ZONE 'UTC') + interval. created_at is UTC ISO text.
+    if _ENGINE == "postgres":
+        local_ts = "((c.created_at::timestamptz AT TIME ZONE 'UTC') + (%s)::interval)::text"
+        now_ts = "(((now() AT TIME ZONE 'UTC') + (%s)::interval)::text)"
+        day_expr = f"substr({local_ts}, 1, 10)"
+        month_cond = f"substr({local_ts}, 1, 7) = substr({now_ts}, 1, 7)"
+    else:
+        day_expr = "substr(datetime(c.created_at, ?), 1, 10)"
+        month_cond = "substr(datetime(c.created_at, ?), 1, 7) = substr(datetime('now', ?), 1, 7)"
     with _conn() as conn:
         by_day = conn.execute(
-            "SELECT substr(datetime(c.created_at, ?), 1, 10) AS day, "
+            f"SELECT {day_expr} AS day, "
             "COUNT(*) calls, COALESCE(SUM(c.in_tok),0) in_tok, "
             "COALESCE(SUM(c.out_tok),0) out_tok, COALESCE(SUM(c.cost_usd),0) cost_usd "
             "FROM llm_calls c JOIN sessions s ON c.session_id = s.id "
@@ -185,12 +195,12 @@ def get_usage_trend(user_id: str, days: int = 30, tz_offset_min: int = 0) -> dic
         # existing run moves its point to the right and grows its bar — i.e. the
         # trend reflects your most recent activity. Raw UTC ISO; rendered local.
         by_session = conn.execute(
-            "SELECT s.id, s.topic, MAX(c.created_at) AS at, "
+            "SELECT s.id, s.topic, MAX(c.created_at) AS \"at\", "
             "COUNT(*) calls, COALESCE(SUM(c.in_tok),0) in_tok, "
             "COALESCE(SUM(c.out_tok),0) out_tok, COALESCE(SUM(c.cost_usd),0) cost_usd "
             "FROM llm_calls c JOIN sessions s ON c.session_id = s.id "
             f"WHERE s.user_id = {_PH} "
-            "GROUP BY s.id ORDER BY at DESC LIMIT 60",
+            "GROUP BY s.id ORDER BY \"at\" DESC LIMIT 60",
             (user_id,),
         ).fetchall()
 
@@ -222,7 +232,7 @@ def get_usage_trend(user_id: str, days: int = 30, tz_offset_min: int = 0) -> dic
             "SELECT COUNT(*) calls, COALESCE(SUM(c.cost_usd),0) cost_usd "
             "FROM llm_calls c JOIN sessions s ON c.session_id = s.id "
             f"WHERE s.user_id = {_PH} "
-            "AND substr(datetime(c.created_at, ?), 1, 7) = substr(datetime('now', ?), 1, 7)",
+            f"AND {month_cond}",
             (user_id, tz_mod, tz_mod),
         ).fetchone()
 

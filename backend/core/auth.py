@@ -10,6 +10,7 @@ sessions (tenant isolation).
 endpoints that should work signed-out during local dev.
 """
 import logging
+import os
 from functools import lru_cache
 
 from fastapi import Header, HTTPException
@@ -136,5 +137,11 @@ def require_user(authorization: str | None = Header(default=None)) -> str:
       returned id isolates each user's sessions.
     """
     if not _auth_configured():
+        # Hosted (Cloud Run sets K_SERVICE) or REQUIRE_AUTH=1: NEVER fall back to the shared
+        # "local" user. That fallback once silently put every signed-in account into one
+        # workspace after a deploy that lacked SUPABASE_* settings. Fail closed instead.
+        if os.environ.get("K_SERVICE") or os.environ.get("REQUIRE_AUTH") == "1":
+            log.error("Auth is not configured (SUPABASE_URL / SUPABASE_JWT_SECRET missing); refusing request.")
+            raise HTTPException(503, "Sign-in is not configured on the server. Please contact support.")
         return "local"
     return current_user_id(authorization)

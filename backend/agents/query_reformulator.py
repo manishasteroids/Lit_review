@@ -31,11 +31,16 @@ class QueryReformulator(Agent):
         'biotech or life sciences; otherwise \\"other\\""}.'
     )
 
-    def run(self, topic: str) -> dict:
+    def run(self, topic: str, context: str = "") -> dict:
+        """`context` is optional text fetched from links in the prompt (see
+        core/url_context.py). The original `topic` is still what is stored/shown."""
         # call_json() retries once on a malformed response instead of
         # crashing the very first pipeline stage on what's almost always a
         # one-off JSON formatting slip — see its docstring in core/llm_client.py.
-        data = self.llm.call_json(user_text=f"Research topic: {topic}", system=self.SYSTEM)
+        user_text = f"Research topic: {topic}"
+        if context:
+            user_text += f"\n\n{context}"
+        data = self.llm.call_json(user_text=user_text, system=self.SYSTEM)
         # Trust the model's classification if valid; fall back to a free
         # keyword check (core/domain_classifier.py) if it's missing/malformed
         # rather than letting a bad field silently break routing downstream.

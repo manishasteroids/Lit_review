@@ -9,6 +9,12 @@ import { api } from "../api/client.js";
 // approach MethodsPanel.jsx's STATUS palette already uses for score dots.
 const ACCENTS = ["#6c5ce7", "#0e9488", "#d97f3d", "#c0447e", "#3a7bd5", "#5f9b3f"];
 
+const KINDS = [
+  { id: "auto", label: "Let Sift decide", help: "Picks the kind that fits your field: arguments for philosophy and humanities, studies for science." },
+  { id: "conceptual", label: "Conceptual / argument", help: "Arguable claims examined by analysis, comparison of positions or cases. No simulations or equations." },
+  { id: "empirical", label: "Empirical study", help: "Tested with real data: a study, survey, measurement or an existing dataset." },
+  { id: "computational", label: "Computational model", help: "Tested with a simulation or model, with named methods and parameters." },
+];
 const READING_WIDTH = 720; // prose (notes, rationale) stays legible; grids/diagrams use the full column
 
 /**
@@ -58,12 +64,17 @@ export default function HypothesisAgentPanel({
   const reverifications = data?.reverifications || [];
   const metaReviewStale = !!data?.meta_review_stale;
   const [showAbout, setShowAbout] = useState(false);
-  // Hypothesis card layout: "grid" (side-by-side, good for comparing at a
-  // glance) or "sequential" (one at a time with Prev/Next, easier to read
-  // a single hypothesis's full detail without the eye jumping columns).
-  // Grid stays the default; this is a display-only toggle, no data changes.
-  const [hypLayout, setHypLayout] = useState("grid");
+  // Hypotheses are shown one at a time (Prev/Next). A side-by-side grid used to
+  // be offered too, but it only made each card harder to read.
   const [hypCursor, setHypCursor] = useState(0);
+  const [showMoreRec, setShowMoreRec] = useState(false);   // recommendation's secondary detail
+  // Options for the NEXT run: what kind of hypotheses, and any hard limits.
+  const [kind, setKind] = useState("auto");
+  const [constraints, setConstraints] = useState("");
+  const savedOptions = data?.options;
+  useEffect(() => {
+    if (savedOptions) { setKind(savedOptions.kind || "auto"); setConstraints(savedOptions.constraints || ""); }
+  }, [result?.id]);
   // Export this run as .docx / .pdf (carried over from the retired Methods tab).
   const [exporting, setExporting] = useState(null);
   const [exportErr, setExportErr] = useState("");
@@ -95,7 +106,7 @@ export default function HypothesisAgentPanel({
     <div>
       <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12, flexWrap: "wrap" }}>
         <h3 style={{ margin: 0 }}>Hypothesis Agent</h3>
-        <button onClick={onRun} disabled={busy || !runId} type="button">
+        <button onClick={() => onRun({ kind, constraints: constraints.trim() })} disabled={busy || !runId} type="button">
           {busy ? "Working…" : data ? "Run again" : "Run hypothesis pipeline"}
         </button>
         <button
@@ -117,6 +128,13 @@ export default function HypothesisAgentPanel({
             </button>
           </span>
         )}
+        {data?.options && (
+          <span style={{ ...muted, fontSize: 12, padding: "3px 10px", borderRadius: 999, border: "1px solid var(--border,#e5e7eb)" }}
+            title={data.options.constraints || undefined}>
+            {(KINDS.find((k) => k.id === data.options.kind) || KINDS[0]).label}
+            {data.options.constraints ? " · with limits" : ""}
+          </span>
+        )}
         {plan?.domain && (
           <span style={{
             fontSize: 12, fontWeight: 600, padding: "3px 10px", borderRadius: 999,
@@ -128,6 +146,56 @@ export default function HypothesisAgentPanel({
       </div>
 
       {exportErr && <div style={{ color: "#c0392b", fontSize: 13, margin: "0 0 12px" }}>{exportErr}</div>}
+
+      {/* What to generate: picked BEFORE running. Without this every topic got a
+          quantitative experiment, even a philosophy question. */}
+      <div style={{
+        margin: "0 0 14px", padding: "12px 14px", borderRadius: 10, maxWidth: READING_WIDTH,
+        border: "1px solid var(--border,#e5e7eb)",
+      }}>
+        <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 6 }}>What kind of hypotheses do you want?</div>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+          {KINDS.map((k) => (
+            <button key={k.id} type="button" disabled={busy} onClick={() => setKind(k.id)} style={{
+              border: "1px solid " + (kind === k.id ? "var(--accent,#6c5ce7)" : "var(--border,#e5e7eb)"),
+              background: kind === k.id ? "var(--accent,#6c5ce7)" : "transparent",
+              color: kind === k.id ? "#fff" : "inherit", borderRadius: 999, padding: "4px 12px",
+              fontSize: 12.5, fontWeight: 600, fontFamily: "inherit", cursor: busy ? "default" : "pointer",
+            }}>{k.label}</button>
+          ))}
+        </div>
+        <div style={{ ...muted, fontSize: 12.5, marginBottom: 8 }}>{KINDS.find((k) => k.id === kind)?.help}</div>
+        <input
+          value={constraints} disabled={busy} maxLength={600}
+          onChange={(e) => setConstraints(e.target.value)}
+          placeholder="Optional limits, e.g. no new data collection · published sources only · no wet lab"
+          style={{
+            width: "100%", boxSizing: "border-box", padding: "7px 10px", fontSize: 13, fontFamily: "inherit",
+            border: "1px solid var(--border,#e5e7eb)", borderRadius: 8, background: "transparent", color: "inherit",
+          }}
+        />
+      </div>
+
+      {data?.diversity && (
+        <div style={{
+          fontSize: 13, lineHeight: 1.55, margin: "0 0 14px", padding: "10px 14px", borderRadius: 10,
+          background: "var(--indigo-soft,#eeecfd)", color: "var(--txt)",
+        }}>
+          <b>Diversity:</b> {data.diversity.candidates} drafts → {data.diversity.kept} distinct direction
+          {data.diversity.kept === 1 ? "" : "s"}
+          {data.diversity.candidates > data.diversity.kept ? ` (near-duplicates were merged)` : ""}.
+          {data.diversity.directions.some((d) => d.merged.length > 0) && (
+            <details style={{ marginTop: 4 }}>
+              <summary style={{ cursor: "pointer", ...muted }}>What was merged</summary>
+              <ul style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+                {data.diversity.directions.filter((d) => d.merged.length > 0).map((d, n) => (
+                  <li key={n}><b>{d.label || `H${d.kept_index + 1}`}</b>: {d.merged.join(" · ")}</li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      )}
       {data?.refinement && (
         <div style={{
           fontSize: 13, lineHeight: 1.55, margin: "0 0 14px", padding: "10px 14px", borderRadius: 10,
@@ -152,10 +220,12 @@ export default function HypothesisAgentPanel({
 
       {showAbout && (
         <div style={{ ...muted, fontSize: 13, margin: "0 0 16px", lineHeight: 1.5, maxWidth: READING_WIDTH }}>
-          Reads this literature review's extractions and synthesis, generates up to 6
-          genuinely distinct hypotheses, critiques each one, then runs them through a
-          head-to-head ranking bracket and writes a final recommendation. Hypotheses
-          the critic scores low are rewritten and re-scored once before ranking.
+          Reads this literature review's extractions and synthesis, drafts several
+          hypotheses of the kind you choose, merges near-duplicates so each one is a
+          different direction, critiques them, checks the wider literature for the closest
+          existing work, then runs them through a head-to-head ranking bracket and writes a
+          final recommendation. Hypotheses the critic scores low are rewritten and
+          re-scored once before ranking.
           Read-only for now: no editing or challenging a hypothesis here yet.
         </div>
       )}
@@ -198,31 +268,56 @@ export default function HypothesisAgentPanel({
             <div style={{ fontSize: 14, marginBottom: 8, maxWidth: READING_WIDTH, lineHeight: 1.5 }}>
               <CitedText text={metaReview.recommendation} papers={papers} citeNum={citeNum} />
             </div>
+            {metaReview.argument && (
+              <div style={{ fontSize: 14, marginBottom: 8, maxWidth: READING_WIDTH, lineHeight: 1.55 }}>
+                <b>The argument: </b>
+                <CitedText text={metaReview.argument} papers={papers} citeNum={citeNum} />
+              </div>
+            )}
             {metaReview.why_champion_won && (
               <div style={{ fontSize: 13, marginBottom: 4, maxWidth: READING_WIDTH, lineHeight: 1.5 }}>
-                <span style={muted}>Why it won:</span>{" "}
+                <span style={muted}>Why this one:</span>{" "}
                 <CitedText text={metaReview.why_champion_won} papers={papers} citeNum={citeNum} />
               </div>
             )}
-            {metaReview.when_to_reconsider_runner_up && (
-              <div style={{ fontSize: 13, marginBottom: 4, maxWidth: READING_WIDTH, lineHeight: 1.5 }}>
-                <span style={muted}>
-                  Reconsider H{typeof runnerUpIndex === "number" ? runnerUpIndex + 1 : "?"} if:
-                </span>{" "}
-                <CitedText text={metaReview.when_to_reconsider_runner_up} papers={papers} citeNum={citeNum} />
-              </div>
+            {(metaReview.when_to_reconsider_runner_up || (metaReview.caveats || []).length > 0
+              || (metaReview.technical_notes || []).length > 0) && (
+              <button type="button" onClick={() => setShowMoreRec((o) => !o)} style={{
+                background: "none", border: "none", cursor: "pointer", padding: 0, margin: "6px 0",
+                fontSize: 12.5, fontWeight: 600, color: "var(--accent,#6c5ce7)",
+              }}>
+                {showMoreRec ? "Hide" : "Show"} alternatives, cautions and technical notes {showMoreRec ? "▲" : "▼"}
+              </button>
             )}
-            {(metaReview.caveats || []).length > 0 && (
-              <div style={{ fontSize: 13, marginTop: 8, maxWidth: READING_WIDTH, lineHeight: 1.5 }}>
-                <span style={muted}>Watch out for:</span>{" "}
-                {metaReview.caveats.map((c, j) => (
-                  <React.Fragment key={j}>
-                    {j > 0 && " · "}
-                    <CitedText text={c} papers={papers} citeNum={citeNum} />
-                  </React.Fragment>
-                ))}
-              </div>
-            )}
+            {showMoreRec && (<>
+              {metaReview.when_to_reconsider_runner_up && (
+                <div style={{ fontSize: 13, marginBottom: 4, maxWidth: READING_WIDTH, lineHeight: 1.5 }}>
+                  <span style={muted}>
+                    Reconsider H{typeof runnerUpIndex === "number" ? runnerUpIndex + 1 : "?"} if:
+                  </span>{" "}
+                  <CitedText text={metaReview.when_to_reconsider_runner_up} papers={papers} citeNum={citeNum} />
+                </div>
+              )}
+              {(metaReview.caveats || []).length > 0 && (
+                <div style={{ fontSize: 13, marginTop: 6, maxWidth: READING_WIDTH, lineHeight: 1.5 }}>
+                  <span style={muted}>Keep in mind:</span>{" "}
+                  {metaReview.caveats.map((c, j) => (
+                    <React.Fragment key={j}>
+                      {j > 0 && " · "}
+                      <CitedText text={c} papers={papers} citeNum={citeNum} />
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+              {(metaReview.technical_notes || []).length > 0 && (
+                <div style={{ fontSize: 12.5, marginTop: 6, maxWidth: READING_WIDTH, lineHeight: 1.5 }}>
+                  <span style={muted}>Technical notes:</span>{" "}
+                  {metaReview.technical_notes.map((c, j) => (
+                    <React.Fragment key={j}>{j > 0 && " · "}{c}</React.Fragment>
+                  ))}
+                </div>
+              )}
+            </>)}
           </div>
         </div>
       )}
@@ -264,55 +359,7 @@ export default function HypothesisAgentPanel({
 
       {(plan?.hypotheses || []).some((_, i) => critiqueByIndex[i]) && <ScoreLegend />}
 
-      {(plan?.hypotheses || []).length > 0 && (
-        <div style={{ display: "flex", alignItems: "center", gap: 8, margin: "4px 0 12px" }}>
-          <div style={{
-            display: "inline-flex", border: "1px solid var(--border,#e5e7eb)",
-            borderRadius: 8, overflow: "hidden",
-          }}>
-            {[["grid", "Side by side"], ["sequential", "One at a time"]].map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setHypLayout(id)}
-                style={{
-                  border: "none", cursor: "pointer", padding: "6px 12px", fontSize: 12.5,
-                  fontWeight: 600, fontFamily: "inherit",
-                  background: hypLayout === id ? "var(--accent,#6c5ce7)" : "transparent",
-                  color: hypLayout === id ? "#fff" : "var(--muted,#667)",
-                }}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {(plan?.hypotheses || []).length > 0 && hypLayout === "grid" && (
-        <div style={{
-          display: "grid", gap: 16, marginTop: 4,
-          gridTemplateColumns: "repeat(auto-fit, minmax(420px, 1fr))",
-        }}>
-          {plan.hypotheses.map((h, i) => (
-            <ReadOnlyHypothesisCard
-              key={i}
-              h={h}
-              i={i}
-              papers={papers}
-              extractions={extractions}
-              critique={critiqueByIndex[i]}
-              noveltyCheck={noveltyChecks[i]}
-              isChampion={i === championIndex}
-              isRunnerUp={i === runnerUpIndex}
-              accent={ACCENTS[i % ACCENTS.length]}
-              citeNum={citeNum}
-            />
-          ))}
-        </div>
-      )}
-
-      {(plan?.hypotheses || []).length > 0 && hypLayout === "sequential" && (() => {
+      {(plan?.hypotheses || []).length > 0 && (() => {
         const total = plan.hypotheses.length;
         const cursor = Math.min(hypCursor, total - 1);
         const h = plan.hypotheses[cursor];
@@ -345,7 +392,7 @@ export default function HypothesisAgentPanel({
                       type="button"
                       onClick={() => setHypCursor(i)}
                       aria-label={`Go to hypothesis ${i + 1}`}
-                      title={`H${i + 1}${i === championIndex ? " (champion)" : ""}`}
+                      title={`H${i + 1}${plan.hypotheses[i]?.direction ? ": " + plan.hypotheses[i].direction : ""}${i === championIndex ? " (champion)" : ""}`}
                       style={{
                         width: 8, height: 8, borderRadius: "50%", border: "none", padding: 0,
                         cursor: "pointer",
@@ -1174,6 +1221,11 @@ function ReadOnlyHypothesisCard({ h, i, papers, extractions, critique, noveltyCh
     ...(h.baselines || []).map((b) => ({ ...b, role: "baseline" })),
   ].filter((it) => it.from_idx != null);
   const proposed = (h.approaches || []).filter((a) => a.from_idx == null || a.evidenced === false);
+  // Newer hypotheses carry a plain-language summary; the technical design (variables,
+  // metrics, risks, evidence trail) is then tucked behind a toggle. Older ones have no
+  // summary, so they keep showing everything as before.
+  const [showTech, setShowTech] = useState(false);
+  const techOpen = showTech || !h.summary;
 
   return (
     <div style={{
@@ -1199,27 +1251,61 @@ function ReadOnlyHypothesisCard({ h, i, papers, extractions, critique, noveltyCh
         )}
       </div>
 
+      {h.direction && (
+        <div style={{ margin: "2px 0 4px" }}>
+          <span style={{
+            fontSize: 11.5, fontWeight: 600, padding: "2px 9px", borderRadius: 999,
+            border: "1px solid var(--border,#e5e7eb)", color: "var(--muted,#667)",
+          }}>Direction: {h.direction}</span>
+        </div>
+      )}
+
+      {h.summary && (
+        <div style={{
+          margin: "8px 0", padding: "10px 12px", borderRadius: 8, fontSize: 14, lineHeight: 1.55,
+          background: "var(--chip,#f1f0fb)",
+        }}>
+          <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 0.4, ...muted, marginBottom: 3 }}>
+            In plain words
+          </div>
+          <CitedText text={h.summary} papers={papers} citeNum={citeNum} />
+        </div>
+      )}
+
       {h.rationale && (
         <div style={{ fontSize: 13, margin: "6px 0" }}>
+          {h.summary && <b>Why: </b>}
           <CitedText text={h.rationale} papers={papers} citeNum={citeNum} />
         </div>
       )}
 
+      {noveltyCheck && <NoveltyBadge noveltyCheck={noveltyCheck} />}
+
+      {h.summary && (
+        <button type="button" onClick={() => setShowTech((o) => !o)} style={{
+          background: "none", border: "none", cursor: "pointer", padding: 0, margin: "6px 0",
+          fontSize: 12.5, fontWeight: 600, color: "var(--accent,#6c5ce7)",
+        }}>
+          {showTech ? "Hide" : "Show"} technical design (variables, metrics, evidence) {showTech ? "▲" : "▼"}
+        </button>
+      )}
+
+      {techOpen && (<>
       {(h.variables?.independent || h.variables?.dependent || h.setup) && (
         <div style={{ display: "flex", alignItems: "stretch", gap: 8, flexWrap: "wrap", margin: "8px 0" }}>
           <div style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border,#e5e7eb)", background: "var(--chip,#f1f0fb)", fontSize: 13 }}>
             <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 0.4, ...muted, marginBottom: 3 }}>Independent</div>
-            {h.variables?.independent || "—"}
+            {h.variables?.independent ? <CitedText text={h.variables.independent} papers={papers} citeNum={citeNum} /> : "—"}
           </div>
           <span aria-hidden="true" style={{ alignSelf: "center", ...muted }}>→</span>
           <div style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border,#e5e7eb)", fontSize: 13 }}>
             <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 0.4, ...muted, marginBottom: 3 }}>Setup</div>
-            {h.setup || "—"}
+            {h.setup ? <CitedText text={h.setup} papers={papers} citeNum={citeNum} /> : "—"}
           </div>
           <span aria-hidden="true" style={{ alignSelf: "center", ...muted }}>→</span>
           <div style={{ flex: 1, minWidth: 0, padding: "8px 10px", borderRadius: 8, border: "1px solid var(--border,#e5e7eb)", background: "var(--chip,#f1f0fb)", fontSize: 13 }}>
             <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 0.4, ...muted, marginBottom: 3 }}>Dependent</div>
-            {h.variables?.dependent || "—"}
+            {h.variables?.dependent ? <CitedText text={h.variables.dependent} papers={papers} citeNum={citeNum} /> : "—"}
           </div>
         </div>
       )}
@@ -1243,8 +1329,6 @@ function ReadOnlyHypothesisCard({ h, i, papers, extractions, critique, noveltyCh
         </div>
       )}
 
-      {noveltyCheck && <NoveltyBadge noveltyCheck={noveltyCheck} />}
-
       {(items.length > 0 || proposed.length > 0) && (
         <div style={{ margin: "10px 0" }}>
           <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
@@ -1263,7 +1347,7 @@ function ReadOnlyHypothesisCard({ h, i, papers, extractions, critique, noveltyCh
                 {items.map((it, j) => (
                   <tr key={j}>
                     <td style={{ padding: "4px 8px 4px 0" }}>
-                      {it.name} [<CiteLink idx={it.from_idx} papers={papers} label={it.from_idx} citeNum={citeNum} />]
+                      <CitedText text={it.name} papers={papers} citeNum={citeNum} /> [<CiteLink idx={it.from_idx} papers={papers} label={it.from_idx} citeNum={citeNum} />]
                     </td>
                     <td style={{ padding: "4px 8px 4px 0", maxWidth: 240 }}>{titleFor(it.from_idx) || "—"}</td>
                     <td style={{ padding: "4px 8px 4px 0", ...muted }}>{findingFor(it.from_idx) || "—"}</td>
@@ -1279,6 +1363,7 @@ function ReadOnlyHypothesisCard({ h, i, papers, extractions, critique, noveltyCh
           )}
         </div>
       )}
+      </>)}
 
       {critique && <ScoreBars critique={critique} papers={papers} citeNum={citeNum} />}
     </div>
@@ -1295,7 +1380,17 @@ function ReadOnlyHypothesisCard({ h, i, papers, extractions, critique, noveltyCh
 function NoveltyBadge({ noveltyCheck }) {
   const muted = { color: "var(--muted, #667)" };
   const found = !!noveltyCheck.prior_art_found;
-  const match = noveltyCheck.closest_match;
+  // Newer runs carry up to 3 closest papers; older saved runs only have `closest_match`.
+  const closest = (noveltyCheck.closest_papers && noveltyCheck.closest_papers.length)
+    ? noveltyCheck.closest_papers
+    : (noveltyCheck.closest_match
+        ? [{ ...noveltyCheck.closest_match, difference: noveltyCheck.closest_match.why_similar }] : []);
+  const searched = noveltyCheck.searched;
+  const unchecked = searched === 0;
+  // Never "novel": a limited search can miss things. The most we claim is "no close match found".
+  const headline = found ? "Possible prior art found"
+    : unchecked ? "Prior art not checked (search returned nothing)"
+    : "No close match found";
   return (
     <div style={{
       margin: "8px 0", padding: "8px 10px", borderRadius: 8, fontSize: 12.5,
@@ -1304,26 +1399,28 @@ function NoveltyBadge({ noveltyCheck }) {
     }}>
       <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
         <span aria-hidden="true">{found ? "⚠️" : "🔎"}</span>
-        {found ? "Possible prior art found" : "No close prior art found"}
-        {typeof noveltyCheck.searched === "number" && (
+        {headline}
+        {typeof searched === "number" && (
           <span style={{ ...muted, fontWeight: 400, marginLeft: "auto" }}>
-            {noveltyCheck.searched} paper{noveltyCheck.searched === 1 ? "" : "s"} searched
+            {searched} paper{searched === 1 ? "" : "s"} searched
           </span>
         )}
       </div>
-      {found && match && (
-        <div style={{ marginTop: 4 }}>
-          {match.url ? (
-            <a href={match.url} target="_blank" rel="noreferrer">{match.title || "closest match"}</a>
-          ) : (
-            <b>{match.title || "closest match"}</b>
-          )}
-          {match.year ? ` (${match.year})` : ""}
-          {match.why_similar && <div style={muted}>{match.why_similar}</div>}
-        </div>
-      )}
       {noveltyCheck.novelty_note && (
         <div style={{ ...muted, marginTop: 4 }}>{noveltyCheck.novelty_note}</div>
+      )}
+      {closest.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          <div style={{ fontWeight: 600, marginBottom: 2 }}>Closest existing work</div>
+          {closest.map((c, j) => (
+            <div key={j} style={{ marginBottom: 4 }}>
+              {c.url ? <a href={c.url} target="_blank" rel="noreferrer">{c.title || "paper"}</a> : <b>{c.title || "paper"}</b>}
+              {c.year ? ` (${c.year})` : ""}
+              {c.relation && <span style={{ ...muted, fontSize: 11.5 }}> · {c.relation}</span>}
+              {c.difference && <div style={muted}>How this differs: {c.difference}</div>}
+            </div>
+          ))}
+        </div>
       )}
     </div>
   );

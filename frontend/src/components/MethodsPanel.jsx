@@ -190,7 +190,7 @@ export function CiteLink({ idx, papers, label, citeNum }) {
 // visual distinction from ordinary prose (worse than the bracket case,
 // since at least "[0]" LOOKS like a citation even when it's confusingly
 // 0-indexed).
-const CITATION_RE = /\[(\d+(?:\s*,\s*\d+)*)\]|\b([Pp]apers?)\s+(\d+(?:\s*(?:,|\/|and)\s*\d+)*)\b/g;
+const CITATION_RE = /\[(\d+(?:\s*,\s*\d+)*)\]|\b([Pp]apers?|[Ii]dxs?)[\s-]+(\d+(?:\s*(?:,|\/|and)\s*\d+)*)\b/g;
 
 function splitNums(raw) {
   return raw.split(/\s*(?:,|\/|and)\s*/i).map((s) => s.trim()).filter(Boolean);
@@ -211,7 +211,9 @@ export function CitedText({ text, papers = [], style, citeNum }) {
       });
       nodes.push("]");
     } else {
-      nodes.push(`${m[2]} `);
+      // "idx 25, 44" is internal jargon -> read as "papers 25, 44" (and link it like one).
+      const word = /^idxs?$/i.test(m[2]) ? (/[,/]|and/.test(m[3]) ? "papers" : "paper") : m[2];
+      nodes.push(`${word} `);
       splitNums(m[3]).forEach((num, j) => {
         if (j > 0) nodes.push(", ");
         nodes.push(<CiteLink key={`c${key++}`} idx={Number(num)} papers={papers} label={num} citeNum={citeNum} />);
@@ -592,6 +594,15 @@ function HypothesisCard({ h, i, papers, extractions, critique, debate, busy, onU
         </>
       ) : (
         <>
+          {h.summary && (
+            <div style={{ margin: "6px 0 8px", padding: "10px 12px", borderRadius: 8, fontSize: 14,
+              lineHeight: 1.55, background: "var(--chip,#f1f0fb)" }}>
+              <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 0.4, ...muted, marginBottom: 3 }}>
+                In plain words
+              </div>
+              <CitedText text={h.summary} papers={papers} />
+            </div>
+          )}
           {h.rationale && (
             <CitedText text={h.rationale} papers={papers} style={{ ...muted, fontSize: 13, marginBottom: 4, display: "block" }} />
           )}

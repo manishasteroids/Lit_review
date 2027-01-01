@@ -40,8 +40,8 @@ class HypothesisRankerAgent(Agent):
         "Never call it a tie -- pick one, even when both are weak or both are "
         "strong. "
         'Respond ONLY with JSON (no markdown): {"winner":"a" or "b",'
-        '"reason":"1-2 sentences on what specifically decided it, referencing '
-        'the actual hypotheses (not just their scores)"}'
+        '"reason":"1-2 plain sentences on what specifically decided it, about the '
+        'ideas themselves (no score talk, no paper numbers, no parameter or algorithm names)"}'
     )
 
     def run(self, topic: str, hyp_a: dict, critique_a: dict | None,

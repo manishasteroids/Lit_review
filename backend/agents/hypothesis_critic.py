@@ -61,7 +61,7 @@ class HypothesisCriticAgent(Agent):
         'impression"}'
     )
 
-    def run(self, topic: str, plan: dict, extractions: list[dict]) -> dict:
+    def run(self, topic: str, plan: dict, extractions: list[dict], guidance: str = "") -> dict:
         hyps = (plan or {}).get("hypotheses", [])
         if not hyps:
             return {"critiques": [], "note": "No hypotheses to critique."}
@@ -78,6 +78,10 @@ class HypothesisCriticAgent(Agent):
                     f"Research topic: {topic}\n\n"
                     f"Hypotheses to critique (0-indexed):\n{json.dumps(hyps)}\n\n"
                     f"Papers they should be grounded in (cite by idx):\n{json.dumps(compact)}"
+                    + (f"\n\nContext for scoring: {guidance}\nJudge testability against that kind: for "
+                       "a conceptual hypothesis, testable means scholars could support or challenge the "
+                       "claim by analysis; do not penalise the absence of numeric metrics or datasets."
+                       if guidance and "conceptual" in guidance else "")
                 ),
                 system=self.SYSTEM,
                 max_tokens=max_tokens,
