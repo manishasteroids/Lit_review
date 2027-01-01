@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { createAccountGuard } from "./accountGuard.js";
 
 const url = import.meta.env.VITE_SUPABASE_URL;
 const anon = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -35,6 +36,16 @@ export const supabase = authEnabled
       auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true },
     })
   : null;
+
+// Subscribed here, ahead of any component, so the reset applies app-wide
+// (including a sign-out or account switch made in another tab).
+if (supabase) {
+  const onUser = createAccountGuard({
+    storage: window.localStorage,
+    reload: () => window.location.reload(),
+  });
+  supabase.auth.onAuthStateChange((_event, session) => onUser(session?.user?.id));
+}
 
 // Force a token refresh (used after a 401 from the backend). Returns the new
 // access token, or null if the refresh token itself is gone (real re-login).
