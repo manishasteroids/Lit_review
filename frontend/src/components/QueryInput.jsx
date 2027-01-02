@@ -1,4 +1,6 @@
-import React from "react";
+import React, { useState } from "react";
+import { api } from "../api/client.js";
+import { useImageAttach, AttachButton, ImageStrip, withTranscription } from "./ImageAttach.jsx";
 import { Sparkles, Cpu, Play, ChevronRight, Brain, FileText } from "./icons.jsx";
 import { tierOf, TIER_META } from "../modelTiers.js";
 
@@ -120,8 +122,30 @@ export function ModeBar({ modes, mode, setMode }) {
 }
 
 export default function QueryInput({ topic, setTopic, busy, onRun, onAnalyzeDocs }) {
+  const [imgErr, setImgErr] = useState(null);
+  const [reading, setReading] = useState(false);
+  const attach = useImageAttach(setImgErr);
+
+  // The pipeline is text-only: transcribe attached screenshots, add that text to
+  // the question (so it stays visible/editable in the prompt box), then run.
+  async function run() {
+    if (!attach.images.length) { onRun(); return; }
+    setReading(true); setImgErr(null);
+    try {
+      const r = await api.describeImages(attach.payload(), topic.trim());
+      const full = withTranscription(topic.trim(), attach.images.length, r.text);
+      setTopic(full);
+      attach.clear();
+      onRun(full);
+    } catch (e) {
+      setImgErr(e.message || "Couldn't read the attached image(s).");
+    } finally {
+      setReading(false);
+    }
+  }
+
   return (
-    <div className="card">
+    <div className="card" {...attach.dropProps}>
       <div className="card-h">
         <div className="ic"><Sparkles size={16} /></div>
         <h3>Research question</h3>
@@ -133,16 +157,20 @@ export default function QueryInput({ topic, setTopic, busy, onRun, onAnalyzeDocs
         placeholder="e.g. How do deep-learning models predict translation efficiency from mRNA sequence?"
         value={topic}
         onChange={(e) => setTopic(e.target.value)}
+        onPaste={attach.onPaste}
       />
+      <ImageStrip attach={attach} />
+      {imgErr && <div className="muted tiny" role="alert" style={{ color: "#b3261e", marginTop: 6 }}>{imgErr}</div>}
       <div className="ex-row">
         {EXAMPLES.map((ex) => (
           <button key={ex} className="ex" onClick={() => setTopic(ex)}>{ex}</button>
         ))}
       </div>
       <div style={{ marginTop: 16, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <button className="btn" disabled={!topic.trim() || busy} onClick={onRun}>
-          <Play size={15} /> Run pipeline
+        <button className="btn" disabled={!topic.trim() || busy || reading} onClick={run}>
+          <Play size={15} /> {reading ? "Reading images…" : "Run pipeline"}
         </button>
+        <AttachButton attach={attach} disabled={busy || reading} />
         <span className="muted tiny">→ reformulate · search web · filter · extract · synthesize · write</span>
       </div>
 

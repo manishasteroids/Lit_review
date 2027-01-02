@@ -132,6 +132,8 @@ class Settings:
     trial_credit_usd: float = float(os.environ.get("TRIAL_CREDIT_USD", "3.0"))
     # Comma-separated emails allowed to open the admin Users page (/api/admin/*).
     admin_emails: str = os.environ.get("ADMIN_EMAILS", "")
+    # Shared secret the Supabase sign-up webhook sends in X-Hook-Secret.
+    signup_hook_secret: str = os.environ.get("SIGNUP_HOOK_SECRET", "")
     # Comma-separated emails that always get full access, never metered.
     billing_bypass_emails: str = os.environ.get("BILLING_BYPASS_EMAILS", "")
     # Stripe Payment Links (Dashboard > Payment Links), one per paid plan.

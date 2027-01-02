@@ -91,6 +91,27 @@ const SOURCE = {
   patents:          { label: "Patents",          fg: "var(--muted)", bg: "var(--panel2)", title: "Patent record from Google Patents" },
 };
 
+// Abstract that collapses to 3 lines with a Show more / Show less toggle.
+// `all` (true/false/null) is the page-level Expand all / Collapse all override.
+function Abstract({ text, all }) {
+  const [open, setOpen] = useState(false);
+  useEffect(() => { if (all !== null) setOpen(all); }, [all]);
+  const long = text.length > 280;
+  return (
+    <div>
+      <div className="paper-abs" style={!long || open ? undefined : {
+        display: "-webkit-box", WebkitLineClamp: 3, WebkitBoxOrient: "vertical", overflow: "hidden",
+      }}>{text}</div>
+      {long && (
+        <button type="button" className="pt-chat-btn" style={{ marginTop: 4 }}
+          onClick={() => setOpen((o) => !o)}>
+          {open ? "Show less ▲" : "Show more ▼"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function Kv({ k, v }) {
   if (!v || v === "n/a") return null;
   return (
@@ -104,11 +125,70 @@ function Kv({ k, v }) {
   );
 }
 
-export default function PaperFilter({ papers, approved, scope, busy, onToggle, onApprove, onRestart, runId, apiKey, model, notes={}, onNote }) {
+// Follow-up prompt: tell Sift what to change; it rewrites the prompt, drops papers that no
+// longer fit, searches again and adds new ones. One level of undo.
+function RefineSearch({ onRefine, onUndo, busy, info }) {
+  const [text, setText] = useState("");
+  const [showDropped, setShowDropped] = useState(false);
+  async function go() {
+    const t = text.trim();
+    if (!t || busy) return;
+    await onRefine(t);
+    setText("");
+  }
+  return (
+    <div style={{
+      margin: "0 0 14px", padding: "12px 14px", borderRadius: 10,
+      border: "1px solid var(--line)", background: "var(--panel)",
+    }}>
+      <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 6 }}>Not quite right? Tell Sift what to change</div>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <input
+          value={text} disabled={busy} maxLength={800}
+          onChange={(e) => setText(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && go()}
+          placeholder='e.g. "focus on battery electrolytes", "drop the generic LLM-agent papers", "only after 2022"'
+          style={{
+            flex: 1, minWidth: 240, background: "var(--ink)", border: "1px solid var(--line)",
+            borderRadius: 8, color: "var(--txt)", padding: "8px 10px", fontSize: 13,
+            fontFamily: "'Space Grotesk',sans-serif", outline: "none",
+          }}
+        />
+        <button className="btn sm" disabled={busy || !text.trim()} onClick={go}>
+          {busy ? "Updating prompt and list…" : "Update prompt & list"}
+        </button>
+      </div>
+      <div className="muted tiny" style={{ marginTop: 6 }}>
+        Your prompt is rewritten with this change, papers that no longer fit are removed, and new ones are searched for.
+      </div>
+      {info && !busy && (
+        <div className="tiny" style={{ marginTop: 8, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ color: "var(--green, #2e9e5b)" }}>
+            Prompt updated · {info.dropped.length} removed · {info.added} added
+          </span>
+          {info.dropped.length > 0 && (
+            <button className="pt-chat-btn" onClick={() => setShowDropped((o) => !o)}>
+              {showDropped ? "hide removed" : "see removed"}
+            </button>
+          )}
+          <button className="pt-chat-btn" onClick={onUndo}>undo</button>
+        </div>
+      )}
+      {info && showDropped && info.dropped.length > 0 && (
+        <ul className="tiny muted" style={{ margin: "6px 0 0", paddingLeft: 18 }}>
+          {info.dropped.map((d, i) => <li key={i}>{d.title}{d.reason ? ` — ${d.reason}` : ""}</li>)}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export default function PaperFilter({ papers, approved, scope, busy, onToggle, onApprove, onRestart, runId, apiKey, model, notes={}, onNote, onRefine, onUndoRefine, refineBusy = false, refineInfo = null }) {
   const approvedCount = Object.values(approved).filter(Boolean).length;
   const [chatPaper, setChatPaper] = useState(null);
   const [readPaper, setReadPaper] = useState(null);
   const [assess, setAssess] = useState({}); // idx -> { loading | data | error }
+  const [allOpen, setAllOpen] = useState(false); // false = collapsed by default
 
   async function runAssess(p) {
     setAssess((a) => ({ ...a, [p.idx]: { loading: true } }));
@@ -126,8 +206,15 @@ export default function PaperFilter({ papers, approved, scope, busy, onToggle, o
         <div className="ic"><Filter size={16} /></div>
         <h3>Filter sources</h3>
         <span className="tag">human in the loop · {approvedCount}/{papers.length}</span>
+        <button type="button" className="btn ghost sm" style={{ marginLeft: "auto" }}
+          onClick={() => setAllOpen((o) => !o)}>
+          {allOpen ? "Collapse all abstracts" : "Expand all abstracts"}
+        </button>
       </div>
       {scope && <div className="muted tiny" style={{ marginBottom: 12 }}>Scope: {scope}</div>}
+      {onRefine && (
+        <RefineSearch onRefine={onRefine} onUndo={onUndoRefine} busy={refineBusy || busy} info={refineInfo} />
+      )}
 
       {papers.map((p) => {
         const a = assess[p.idx];
@@ -159,7 +246,7 @@ export default function PaperFilter({ papers, approved, scope, busy, onToggle, o
                     {a?.loading ? "assessing…" : a?.data ? "re-assess" : "assess"}
                   </button>
                 </div>
-                {p.abstract && <div className="paper-abs">{p.abstract}</div>}
+                {p.abstract && <Abstract text={p.abstract} all={allOpen} />}
 
                 {a?.error && (
                   <div className="muted tiny" style={{ marginTop: 8, color: "#f08a8a" }}>⚠ {a.error}</div>

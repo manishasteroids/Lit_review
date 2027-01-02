@@ -129,6 +129,27 @@ async function patch(path, body) {
   return res.json();
 }
 
+async function put(path, body) {
+  const send = async () => fetch(BASE + path, {
+    method: "PUT",
+    headers: await authHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify(body || {}),
+  });
+  let res = await send();
+  if (res.status === 401 && (await refreshAccessToken())) {
+    res = await send();
+  }
+  if (!res.ok) {
+    let detail = "Request failed (" + res.status + ")";
+    try {
+      const j = await res.json();
+      if (j.detail) detail = j.detail;
+    } catch (e) {}
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
 async function request(path, body, timeoutMs = REQUEST_TIMEOUT_MS) {
   const send = async () => {
     const ctrl = new AbortController();
@@ -227,8 +248,16 @@ async function streamPost(path, body, onEvent) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  const LOST = "The connection to the server was interrupted before the run finished " +
+    "(the request may have timed out or the server restarted). Please try again.";
   while (true) {
-    const { done, value } = await reader.read();
+    let chunk;
+    try {
+      chunk = await reader.read();
+    } catch (e) {
+      throw new Error(LOST);
+    }
+    const { done, value } = chunk;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split("\n");
@@ -241,6 +270,8 @@ async function streamPost(path, body, onEvent) {
       if (event.type === "done") return event;
     }
   }
+  // Stream closed without a terminal event: never resolve with undefined.
+  throw new Error(LOST);
 }
 
 /**
@@ -262,9 +293,14 @@ export const api = {
   // lookup, then answers on the open-weight model instead of Gemini.
   // `history` = earlier turns of the same conversation ([{question, answer}]),
   // so a follow-up question is understood in context.
-  quickAsk: (question, { apiKey, scope, history } = {}) =>
+  quickAsk: (question, { apiKey, scope, history, images } = {}) =>
     request("/api/quick-ask", { question, api_key: apiKey || undefined, scope: scope || "general",
-      history: history && history.length ? history : undefined }),
+      history: history && history.length ? history : undefined,
+      images: images && images.length ? images : undefined }),
+
+  // Screenshots -> plain text (so they can be added to a Literature Review prompt).
+  describeImages: (images, context) =>
+    request("/api/images/describe", { images, context: context || undefined }),
 
   // Last few days of this user's Home-page quick-ask searches (auto-expires
   // on the backend -- see core/quick_ask_history.py), so they can reopen one
@@ -495,6 +531,26 @@ export const api = {
   // the source is invisible in the UI until a hard refresh, and a retry just
   // reports "already in your sources" against a paper you can't see or undo.
   getRunState: (runId) => getJSON(`/api/runs/${runId}`),
+
+  // Filter stage: fold a follow-up into the prompt and refresh the paper list (or undo it).
+  refineSearch: (runId, instruction, apiKey, model) =>
+    request(`/api/runs/${runId}/refine_search`, { instruction, api_key: apiKey, model }, REFINE_TIMEOUT_MS),
+  undoRefineSearch: (runId) =>
+    request(`/api/runs/${runId}/refine_search`, { undo: true }, REFINE_TIMEOUT_MS),
+
+  // Theme grouping of the included sources (auto-generated, researcher-editable).
+  makeThemes: (runId, { includedIndices, instruction, regroup, apiKey, model } = {}) =>
+    request(`/api/runs/${runId}/themes`, {
+      included_indices: includedIndices, instruction, regroup: !!regroup, api_key: apiKey, model,
+    }),
+  saveThemes: (runId, themes, assignments) =>
+    put(`/api/runs/${runId}/themes`, { themes, assignments }),
+
+  // Follow-up prompt on the source list -> a proposal (remove / add); nothing changes server-side.
+  refineSources: (runId, instruction, includedIndices, apiKey, model) =>
+    request(`/api/runs/${runId}/refine_sources`, {
+      instruction, included_indices: includedIndices, api_key: apiKey, model,
+    }),
 
   reanalyze: (runId, includedIndices, apiKey, model, notes) =>
     request(`/api/runs/${runId}/reanalyze`, {
@@ -836,9 +892,10 @@ export const api = {
   // pipeline moves through fetch -> designer -> critic, then a final
   // {type:"done", run} event, so the UI can show live stage-by-stage
   // progress (see HypothesisPipelineRail) instead of one opaque spinner.
-  createHypothesisRunStream: (sourceRunId, apiKey, model, onEvent) =>
+  createHypothesisRunStream: (sourceRunId, apiKey, model, onEvent, opts = {}) =>
     streamPost("/api/hypothesis/runs/stream",
-      { source_run_id: sourceRunId, api_key: apiKey, model }, onEvent),
+      { source_run_id: sourceRunId, api_key: apiKey, model,
+        hypothesis_kind: opts.kind || "auto", constraints: opts.constraints || undefined }, onEvent),
 
   getHypothesisRun: (hypRunId) =>
     getJSON(`/api/hypothesis/runs/${hypRunId}`),

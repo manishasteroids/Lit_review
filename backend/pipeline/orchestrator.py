@@ -20,7 +20,8 @@ from agents.paper_filter import PaperFilterAgent
 from agents.query_reformulator import QueryReformulator
 from agents.reader_extractor import ReaderExtractorAgent
 from agents.writer import WriterAgent
-from core.config import settings
+from agents.theme_classifier import ThemeClassifierAgent
+from agents.source_refiner import SourceRefinerAgent
 from core.config import settings
 from core.llm_client import LLMClient
 from pipeline.data_analysis import comparison_table, year_distribution
@@ -49,6 +50,8 @@ class RunState:
     stage: str = "query"
     mode: Optional[str] = None      # search mode, so later stages reuse its models
     extract_stats: Optional[dict] = None   # full-text coverage for Deep runs
+    prev_search: Optional[dict] = None  # one-level undo for Filter-stage "refine the search"
+    themes: Optional[dict] = None   # {"themes":[{name,description}], "assignments":{"<idx>": name}} - see agents/theme_classifier
     slide_images: dict = field(default_factory=dict)  # section key -> generated image bytes (opt-in, cached so repeat exports don't re-charge)
     slide_bullets: dict = field(default_factory=dict)  # section key -> Gemini-written slide bullets (cached so repeat pptx exports don't re-call Gemini)
 
@@ -95,6 +98,8 @@ class SiftPipeline:
         self.extractor = ReaderExtractorAgent(self.fast)
         self.synthesizer = CriticSynthesizerAgent(self.mid)
         self.writer = WriterAgent(self.main)
+        self.theme_classifier = ThemeClassifierAgent(self.fast)
+        self.source_refiner = SourceRefinerAgent(self.fast)
         self.evaluator = EvaluatorAgent(self.mid)
         self.experiment_designer = ExperimentDesignerAgent(self.mid)
         self.hypothesis_critic = HypothesisCriticAgent(self.mid)
@@ -115,7 +120,23 @@ class SiftPipeline:
 
         emit("reformulate", "Query Reformulator is analysing your research question…")
         self.fast.stage = "reformulate"
-        run.reform = self.reformulator.run(topic)
+        # Fetch any web links in the prompt so the search is grounded in them.
+        pages, context = [], ""
+        try:
+            from core.url_context import extract_urls, fetch_context, build_context_block
+            if extract_urls(topic):
+                emit("reformulate", "Reading the web page(s) linked in your prompt…")
+                pages = fetch_context(topic)
+                context = build_context_block(pages)
+                for p in pages:
+                    emit("reformulate",
+                         (f"Read: {p['title']}" if p["ok"] else f"Couldn't read {p['url']}: {p['error']}"))
+        except Exception:
+            pages, context = [], ""
+        run.reform = self.reformulator.run(topic, context=context)
+        if pages:
+            run.reform["linked_pages"] = [
+                {"url": p["url"], "title": p["title"], "ok": p["ok"], "error": p["error"]} for p in pages]
         queries = run.reform.get("queries", [])
         if on_progress:
             on_progress({"step": "reformulate",
@@ -137,6 +158,95 @@ class SiftPipeline:
         RUNS[run.run_id] = run
         return run
  
+    # ---- Filter stage: follow-up prompt that refines the prompt AND the list ----
+    @staticmethod
+    def _title_key(p: dict) -> str:
+        import re
+        return re.sub(r"[^a-z0-9]+", " ", (p.get("title") or "").lower()).strip()
+
+    def revise_prompt(self, topic: str, instruction: str) -> str:
+        """Fold a follow-up instruction into the research prompt. Falls back to
+        appending it if the model call fails, so a refine never silently loses it."""
+        system = (
+            "You maintain a researcher's literature-search prompt. Rewrite it so it incorporates the "
+            "researcher's follow-up instruction. Keep the original intent, scope and key terms unless "
+            "the follow-up changes them. Plain prose, at most 130 words, no preamble, no quotation "
+            "marks. Output ONLY the new prompt.")
+        try:
+            out = self.fast.call(
+                user_text=f"Current prompt:\n{topic}\n\nFollow-up instruction:\n{instruction}",
+                system=system, max_tokens=400)
+            out = (out or "").strip().strip('"').strip()
+            if len(out) >= 15:
+                return out[:1200]
+        except Exception:  # noqa: BLE001
+            pass
+        return f"{topic.strip()} Also: {instruction.strip()}"[:1200]
+
+    def refine_search(self, run: RunState, instruction: str) -> dict:
+        """The researcher is not happy with the Filter-stage list and says how to change it.
+        1) fold the instruction into the prompt; 2) drop current papers that no longer fit;
+        3) search again with the new prompt and add what's new. The old state is kept for
+        one undo. Returns the new list plus {old idx -> new idx} for papers that survived,
+        so the UI can keep their approvals and notes."""
+        self._attribute(run.run_id)
+        self.fast.stage = "refine_search"
+        run.prev_search = {"topic": run.topic, "reform": run.reform, "papers": run.papers}
+        revised = self.revise_prompt(run.topic, instruction)
+
+        drop: dict[int, str] = {}
+        extra_queries: list[str] = []
+        try:
+            plan = self.source_refiner.run(revised, instruction, run.papers)
+            drop = {r["idx"]: r["reason"] for r in plan["remove"]}
+            extra_queries = plan["queries"]
+        except Exception:  # noqa: BLE001 - dropping is optional; searching still happens
+            import traceback; traceback.print_exc()
+        kept = [p for p in run.papers if p["idx"] not in drop]
+
+        self.fast.stage = "reformulate"
+        reform = self.reformulator.run(revised)
+        queries = list(dict.fromkeys([*(reform.get("queries") or []), *extra_queries]))
+        self.fast.stage = "search"
+        found = self.searcher.run(
+            revised, queries, limit=self.search_limit, terms=reform.get("terms"),
+            scope=reform.get("scope"), domain=reform.get("domain"))
+
+        have = {self._title_key(p) for p in kept}
+        new = []
+        for p in found:
+            k = self._title_key(p)
+            if not k or k in have or p.get("source") == "model":
+                continue
+            have.add(k)
+            new.append(p)
+        room = max(10, self.search_limit - len(kept))
+        new = new[:room]
+
+        merged, idx_map = [], {}
+        for p in kept:
+            q = dict(p); idx_map[p["idx"]] = len(merged); q["idx"] = len(merged); merged.append(q)
+        added_from = len(merged)
+        for p in new:
+            q = dict(p); q["idx"] = len(merged); merged.append(q)
+
+        run.topic, run.reform, run.papers, run.approved_papers = revised, reform, merged, []
+        run.stage = "filter"
+        return {
+            "topic": revised, "reform": reform, "papers": merged, "idx_map": idx_map,
+            "dropped": [{"title": next((p.get("title") for p in run.prev_search["papers"] if p["idx"] == i), ""),
+                         "reason": r} for i, r in drop.items()],
+            "added": len(new), "first_new_idx": added_from,
+        }
+
+    def undo_refine_search(self, run: RunState) -> Optional[dict]:
+        prev = run.prev_search
+        if not prev:
+            return None
+        run.topic, run.reform, run.papers = prev["topic"], prev["reform"], prev["papers"]
+        run.approved_papers, run.prev_search, run.stage = [], None, "filter"
+        return {"topic": run.topic, "reform": run.reform, "papers": run.papers}
+
     # ---- stage 3: human filter (no LLM call) -----------------------------
     def apply_filter(self, run: RunState, approved_indices: list[int]) -> RunState:
         run.approved_papers = PaperFilterAgent.apply(run.papers, approved_indices)
@@ -158,8 +268,81 @@ class SiftPipeline:
         self.mid.stage = "synthesize"
         emit("synthesize", "Detecting themes, gaps & biases across the papers…")
         run.synthesis = self.synthesizer.run(run.extractions, deep=self.full_text)
+        emit("synthesize", "Grouping the papers into themes…")
+        self.classify_themes(run)
         run.stage = "write"
         return run
+
+    # ---- themes ------------------------------------------------------------
+    def classify_themes(self, run: RunState, regroup: bool = False,
+                        instruction: str | None = None) -> Optional[dict]:
+        """Create or update run.themes for the included papers. Never raises:
+        grouping is a convenience, so a model hiccup must not fail the pipeline.
+          * no themes yet, or regroup/instruction  -> (re)generate the theme set
+          * themes exist (maybe user-edited)       -> only place papers that have
+            no theme yet, leaving the researcher's edits untouched."""
+        papers = list(run.approved_papers)
+        if not papers:
+            return run.themes
+        self._attribute(run.run_id)
+        self.fast.stage = "themes"
+        ex = {e["idx"]: e for e in run.extractions}
+        cur = run.themes or {}
+        have = cur.get("themes") or []
+        try:
+            if regroup or instruction or not have:
+                res = self.theme_classifier.run(run.topic, papers, ex, themes=have or None,
+                                                instruction=instruction)
+                run.themes = res
+            else:
+                assigned = cur.get("assignments") or {}
+                todo = [p for p in papers if str(p["idx"]) not in assigned]
+                if todo:
+                    res = self.theme_classifier.run(run.topic, todo, ex, themes=have, fixed=True)
+                    merged = dict(assigned)
+                    merged.update(res["assignments"])
+                    names = [t["name"] for t in have]
+                    # 'Other' may have been added by the classifier for the new papers.
+                    for t in res["themes"]:
+                        if t["name"] not in names:
+                            names.append(t["name"]); have = have + [t]
+                    run.themes = {"themes": have, "assignments": merged}
+        except Exception:  # noqa: BLE001
+            import traceback; traceback.print_exc()
+        return run.themes
+
+    # ---- Sources page: "fine-tune the list" with a follow-up prompt ----------
+    def propose_source_changes(self, run: RunState, instruction: str, included_indices: list[int]) -> dict:
+        """Interpret the researcher's instruction -> {summary, remove:[{idx,title,reason}],
+        add:[paper...]}. Does NOT modify the run; new candidates carry no idx and are
+        added through the existing add_paper flow once the researcher confirms."""
+        self._attribute(run.run_id)
+        self.fast.stage = "refine"
+        inc = set(included_indices)
+        current = [p for p in run.papers if p.get("idx") in inc]
+        plan = self.source_refiner.run(run.topic, instruction, current)
+        by_idx = {p["idx"]: p for p in current}
+        remove = [{"idx": r["idx"], "title": by_idx[r["idx"]].get("title", ""), "reason": r["reason"]}
+                  for r in plan["remove"]]
+        add: list[dict] = []
+        if plan["queries"]:
+            focus = f"{run.topic}. Focus: {instruction.strip()[:300]}"
+            found = self.searcher.run(focus, plan["queries"], limit=max(12, min(self.search_limit, 25)),
+                                      terms=plan["queries"], scope=(run.reform or {}).get("scope"),
+                                      domain=(run.reform or {}).get("domain"))
+            lo, hi = plan["min_year"], plan["max_year"]
+            for p in found:
+                if p.get("source") == "model":      # unverified fallback records: never propose these
+                    continue
+                try:
+                    y = int(p.get("year")) if p.get("year") else None
+                except (TypeError, ValueError):
+                    y = None
+                if y and ((lo and y < lo) or (hi and y > hi)):
+                    continue
+                p = {k: v for k, v in p.items() if k != "idx"}
+                add.append(p)
+        return {"summary": plan["summary"], "remove": remove, "add": add, "queries": plan["queries"]}
  
     # ---- stage 6: write -----------------------------------------------
     def write(self, run: RunState) -> RunState:
@@ -168,7 +351,7 @@ class SiftPipeline:
         ordered = self._ordered_papers(run)
         extractions_by_idx = {e["idx"]: e for e in run.extractions}
         run.sections = self.writer.run(run.topic, ordered, extractions_by_idx, run.synthesis or {},
-                                        deep=self.full_text)
+                                        deep=self.full_text, themes=run.themes)
         run.stage = "done"
         return run
  
@@ -214,6 +397,7 @@ class SiftPipeline:
         self.llm.run_id = run.run_id
         self.llm.stage = "synthesize"
         run.synthesis = self.synthesizer.run(included_exts, deep=self.full_text)
+        self.classify_themes(run)  # places only new papers; keeps the researcher's edits
         run.sections = {}          # draft literature review is now outdated
         run.stage = "done"
         return run

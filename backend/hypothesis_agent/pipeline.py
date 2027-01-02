@@ -46,7 +46,8 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 
 from agents.academic_search import AcademicSearchAgent
-from agents.experiment_designer import ExperimentDesignerAgent
+from agents.experiment_designer import ExperimentDesignerAgent, kind_guidance
+from agents.hypothesis_diversity import HypothesisDiversityAgent
 from agents.hypothesis_critic import HypothesisCriticAgent
 from agents.hypothesis_meta_review import HypothesisMetaReviewAgent
 from agents.hypothesis_novelty import HypothesisNoveltyAgent
@@ -70,7 +71,12 @@ REFINE_THRESHOLD = 75
 # near-duplicate, not a full literature survey (that's Sift's own search
 # stage). Real API calls (not LLM cost), but still one round-trip per
 # hypothesis, so kept modest.
-NOVELTY_SEARCH_LIMIT = 6
+NOVELTY_SEARCH_LIMIT = 20
+
+# The designer drafts this many candidates; the diversity pass then merges near-
+# duplicates and keeps one per distinct direction, capped at
+# BEST_OUTCOME_MAX_HYPOTHESES.
+CANDIDATE_HYPOTHESES = 8
 
 
 def _next_pow2(n: int) -> int:
@@ -195,6 +201,8 @@ def run_hypothesis_pipeline(
     model: Optional[str] = None,
     on_progress: Optional[Callable[[dict], None]] = None,
     max_hypotheses: int = BEST_OUTCOME_MAX_HYPOTHESES,
+    kind: str = "auto",
+    constraints: Optional[str] = None,
 ) -> dict:
     """The best-outcome pipeline: bridge lookup -> Generation -> Critique ->
     ranking bracket -> Meta-Review, run against a Literature Package snapshot
@@ -270,8 +278,34 @@ def run_hypothesis_pipeline(
     llm.stage = "hypothesis_designer"
     designer = ExperimentDesignerAgent(llm)
     plan = designer.run(topic, synthesis or {}, extractions, kg_bridges=bridges,
-                         max_hypotheses=max_hypotheses)
+                         max_hypotheses=max(max_hypotheses, CANDIDATE_HYPOTHESES),
+                         kind=kind, constraints=constraints)
     emit("designer", "done")
+    guidance = kind_guidance(kind, constraints)
+
+    # Diversity pass: merge near-duplicate drafts, keep one per direction.
+    diversity = None
+    drafts = (plan or {}).get("hypotheses") or []
+    if len(drafts) >= 3:
+        emit("diversity", "start", hypotheses=len(drafts))
+        llm.stage = "hypothesis_diversity"
+        clusters = HypothesisDiversityAgent(llm).run(topic, drafts, cap=max_hypotheses)
+        kept, directions = [], []
+        for c in sorted(clusters, key=lambda c: c["keep"]):
+            h = dict(drafts[c["keep"]])
+            if c["label"]:
+                h["direction"] = c["label"]
+            directions.append({
+                "label": c["label"], "kept_index": len(kept),
+                "merged": [str(drafts[m].get("hypothesis") or "")[:200]
+                           for m in c["members"] if m != c["keep"]],
+            })
+            kept.append(h)
+        plan["hypotheses"] = kept
+        diversity = {"candidates": len(drafts), "kept": len(kept), "directions": directions}
+        emit("diversity", "done", candidates=len(drafts), kept=len(kept))
+    elif len(drafts) > max_hypotheses:
+        plan["hypotheses"] = drafts[:max_hypotheses]
 
     # Computed here (not after the critic call) so its "start" event can
     # report how many hypotheses it's about to score -- the Critic scores
@@ -284,7 +318,7 @@ def run_hypothesis_pipeline(
     emit("critic", "start", hypotheses=len(hyps))
     llm.stage = "hypothesis_critic"
     critic = HypothesisCriticAgent(llm)
-    critique = critic.run(topic, plan, extractions)
+    critique = critic.run(topic, plan, extractions, guidance=guidance)
     emit("critic", "done")
 
     def _index_critiques(c: dict) -> dict[int, dict]:
@@ -324,7 +358,8 @@ def run_hypothesis_pipeline(
             original_crit = {i: critiques_by_index[i] for i in weak}
 
             def _refine_one(i: int) -> tuple[int, dict]:
-                return i, designer.refine(topic, hyps[i], critiques_by_index[i], extractions)
+                return i, designer.refine(topic, hyps[i], critiques_by_index[i], extractions,
+                                          guidance=guidance)
 
             with ThreadPoolExecutor(max_workers=min(3, len(weak))) as ex:
                 for i, new_h in ex.map(_refine_one, weak):
@@ -333,7 +368,7 @@ def run_hypothesis_pipeline(
             # now carries the rewritten text; re-score against that.
             plan["hypotheses"] = hyps
             llm.stage = "hypothesis_critic"
-            critique = critic.run(topic, plan, extractions)
+            critique = critic.run(topic, plan, extractions, guidance=guidance)
             critiques_by_index = _index_critiques(critique)
             for i in weak:
                 after = (critiques_by_index.get(i) or {}).get("overall")
@@ -369,12 +404,16 @@ def run_hypothesis_pipeline(
         def _check_one(item: tuple[int, dict]) -> tuple[int, dict]:
             i, h = item
             query = (h.get("hypothesis") or "").strip()
+            # Short queries derived from the hypothesis: the full sentence is too long
+            # for keyword search APIs and used to fall back to the review topic.
+            qs = novelty_agent.make_queries(h) or ([query[:120]] if query else [])
             try:
                 candidates = searcher.run(
-                    topic=query or topic, queries=[topic], limit=NOVELTY_SEARCH_LIMIT,
-                ) if query else []
+                    topic=query or topic, queries=qs, limit=NOVELTY_SEARCH_LIMIT, terms=qs,
+                ) if qs else []
             except Exception:
                 candidates = []
+            candidates = [c for c in candidates if c.get("source") != "model"]
             return i, novelty_agent.run(topic, h, candidates)
 
         # Each hypothesis's check is a real multi-source HTTP search (see
@@ -445,7 +484,7 @@ def run_hypothesis_pipeline(
             meta_review = meta_reviewer.run(
                 topic, hyps_with_lit[champion_index], critiques_by_index.get(champion_index),
                 hyps_with_lit[runner_up_index], critiques_by_index.get(runner_up_index),
-                history, extractions,
+                history, extractions, guidance=guidance,
             )
             emit("meta_review", "done")
 
@@ -459,7 +498,9 @@ def run_hypothesis_pipeline(
     # recommended. Skipped along with everything above when the Designer
     # produced zero hypotheses (champion_index stays None).
     plausibility_check = None
-    if champion_index is not None:
+    # Skipped for conceptual hypotheses: it checks numeric targets against reported
+    # metrics, and a conceptual claim has none.
+    if champion_index is not None and kind != "conceptual":
         emit("plausibility", "start")
         llm.stage = "hypothesis_plausibility"
         plausibility_agent = HypothesisPlausibilityAgent(llm)
@@ -474,6 +515,8 @@ def run_hypothesis_pipeline(
         "plan": plan,
         "critique": critique,
         "refinement": refinement,
+        "options": {"kind": kind, "constraints": (constraints or "").strip()[:600] or None},
+        "diversity": diversity,
         "novelty_checks": novelty_checks,
         "bracket": bracket,
         "champion_index": champion_index,

@@ -40,6 +40,10 @@ class CreateHypothesisRunBody(BaseModel):
     source_run_id: str
     api_key: str | None = None
     model: str | None = None
+    # What kind of hypotheses to write ("auto" | "conceptual" | "empirical" | "computational")
+    # and any hard limits from the researcher ("no new data collection", ...).
+    hypothesis_kind: str = "auto"
+    constraints: str | None = None
 
 
 # ── Streaming variant (SSE) ─────────────────────────────────────────────────
@@ -78,6 +82,8 @@ async def create_run_stream(body: CreateHypothesisRunBody, user_id: str = Depend
                 api_key=body.api_key,
                 model=body.model,
                 on_progress=on_progress,
+                kind=body.hypothesis_kind,
+                constraints=body.constraints,
             )
             saved = create_hypothesis_run(
                 user_id=user_id,
@@ -124,6 +130,8 @@ def create_run(body: CreateHypothesisRunBody, user_id: str = Depends(require_use
             synthesis=source.synthesis,
             api_key=body.api_key,
             model=body.model,
+            kind=body.hypothesis_kind,
+            constraints=body.constraints,
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

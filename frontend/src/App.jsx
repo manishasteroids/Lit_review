@@ -6,6 +6,7 @@ import { authEnabled } from "./supabase.js";
 import PipelineRail from "./components/PipelineRail.jsx";
 import QueryInput, { ModeBar } from "./components/QueryInput.jsx";
 import UnderstandingCard from "./components/UnderstandingCard.jsx";
+import PromptBanner from "./components/PromptBanner.jsx";
 import PaperFilter from "./components/PaperFilter.jsx";
 import ReviewView from "./components/ReviewView.jsx";
 import SourcesView from "./components/SourcesView.jsx";
@@ -432,6 +433,9 @@ export default function App() {
   // whether the downstream analysis (synth/critique/graph/data/draft) is stale.
   const [included, setIncluded] = useState({}); // idx -> bool
   const [analysisStale, setAnalysisStale] = useState(false);
+  const [refineBusy, setRefineBusy] = useState(false);
+  const [refineInfo, setRefineInfo] = useState(null); // last Filter-stage refine: {dropped, added, snap}
+  const [themes, setThemes] = useState(null); // {themes:[{name,description}], assignments:{idx:name}}
 
   // Live progress messages during search
   const [progressMsgs, setProgressMsgs] = useState([]);
@@ -500,10 +504,10 @@ export default function App() {
         // ran if the Designer produced hypotheses to check (see pipeline.py).
         const d = full?.data || {};
         setHypothesisStageDone({
-          fetch: true, designer: true, critic: true, refine: !!d.refinement,
+          fetch: true, designer: true, diversity: true, critic: true, refine: !!d.refinement,
           novelty: !!(d.novelty_checks && Object.keys(d.novelty_checks).length > 0),
           ranking: !!d.bracket, meta_review: !!d.meta_review,
-          plausibility: !!d.plausibility_check,
+          plausibility: !!d.plausibility_check || d.options?.kind === "conceptual",
         });
       })
       .catch(() => { if (!cancelled) { setHypothesisRun(null); setHypothesisStageDone({}); } });
@@ -526,8 +530,11 @@ export default function App() {
     return () => { cancelled = true; };
   }, [view, currentProject?.id, hypothesisRun?.id]);
 
-  async function runHypothesisPipeline() {
+  async function runHypothesisPipeline(opts) {
     if (!runId) return;
+    // Called with {kind, constraints} from the panel's options form; a bare
+    // click event (older call sites) is ignored.
+    const runOpts = opts && typeof opts === "object" && !opts.nativeEvent && ("kind" in opts || "constraints" in opts) ? opts : {};
     setHypothesisBusy(true); setHypothesisError(null);
     setHypothesisStage(null); setHypothesisStageDone({}); setHypothesisLive({});
     setPinnedHypRunId(null); // a fresh run always becomes "latest" — never stay pinned to an older one
@@ -558,7 +565,7 @@ export default function App() {
             }));
           }
         }
-      });
+      }, runOpts);
       setHypothesisRun(final.run);
       // Recompute the rail's done-state straight from the final saved data
       // (same derivation the "restore a saved run" effect above uses),
@@ -568,10 +575,10 @@ export default function App() {
       // any individual progress event was raced or dropped in transit.
       const d = final.run?.data || {};
       setHypothesisStageDone({
-        fetch: true, designer: true, critic: true, refine: !!d.refinement,
+        fetch: true, designer: true, diversity: true, critic: true, refine: !!d.refinement,
         novelty: !!(d.novelty_checks && Object.keys(d.novelty_checks).length > 0),
         ranking: !!d.bracket, meta_review: !!d.meta_review,
-        plausibility: !!d.plausibility_check,
+        plausibility: !!d.plausibility_check || d.options?.kind === "conceptual",
       });
     } catch (e) {
       setHypothesisError(e.message);
@@ -678,7 +685,7 @@ export default function App() {
     setDisputeBusy(false); setDisputeError(null);
     setReverifyBusy(false); setReverifyError(null);
     setTab("review"); setProgressMsgs([]); setNotes({});
-    setIncluded({}); setAnalysisStale(false);
+    setIncluded({}); setAnalysisStale(false); setThemes(null); setRefineInfo(null);
   }
 
   // Leave whatever project you're in (if any) and start a blank, unfiled chat.
@@ -851,6 +858,7 @@ export default function App() {
         const inc = {};
         Object.entries(d.approved || {}).forEach(([k, v]) => { if (v) inc[Number(k)] = true; });
         setIncluded(inc);
+        setThemes(d.themes || null);
         setAnalysisStale(false);
         setDone({ query: true, reformulate: true, search: true, extract: true, synthesize: true, write: hasReview });
         setStage("done");
@@ -917,14 +925,17 @@ export default function App() {
   const citeNum = {};
   citeOrder.forEach((p, i) => (citeNum[p.idx] = i + 1));
 
-  async function runStart() {
+  async function runStart(override) {
+    // `override` = the full prompt (question + transcribed images) from QueryInput;
+    // when called from a click/retry it is an event or undefined, so use state.
+    const promptText = typeof override === "string" ? override : topic;
     // Gated action: anyone can browse, but running the pipeline needs an account.
     if (!(await ensureAuth())) return;
 
     setBusy(true); setError(null); setPlanNotice(null); setStage("reformulate"); setProgressMsgs([]);
     try {
       const res = await api.createRunStream(
-        topic.trim(),
+        promptText.trim(),
         apiKey || undefined,
         model,
         mode,
@@ -1017,6 +1028,7 @@ export default function App() {
       setExtractStats(doneEv.extract_stats || null);
       setSynth(doneEv.synthesis);
       setSideModules(doneEv.side_modules);
+      setThemes(doneEv.themes || null);
       // Everything approved at the filter stage starts "included" on the Sources page.
       const inc = {}; approvedIndices.forEach((i) => (inc[i] = true));
       setIncluded(inc);
@@ -1030,6 +1042,47 @@ export default function App() {
       setError({ stage: "Reader & Extractor / Critic & Synthesizer", msg: e.message, retry: runApprove });
     } finally {
       setBusy(false);
+    }
+  }
+
+  // ── Filter stage: follow-up prompt that refines the prompt and the list ──
+  async function refineSearchList(instruction) {
+    if (!runId || refineBusy) return;
+    setRefineBusy(true); setError(null);
+    try {
+      const snap = { topic, reform, papers, approved, notes };
+      const r = await api.refineSearch(runId, instruction, apiKey || undefined, model);
+      const newToOld = {};
+      Object.entries(r.idx_map || {}).forEach(([o, n]) => { newToOld[n] = Number(o); });
+      const ap = {}, nt = {};
+      (r.papers || []).forEach((p) => {
+        const old = newToOld[p.idx];
+        ap[p.idx] = old != null ? (approved[old] ?? true) : true;     // kept keep their tick; new start ticked
+        if (old != null && notes[old]) nt[p.idx] = notes[old];
+      });
+      setTopic(r.topic); setReform(r.reform); setPapers(r.papers || []);
+      setApproved(ap); setNotes(nt);
+      setRefineInfo({ dropped: r.dropped || [], added: r.added || 0, snap });
+    } catch (e) {
+      setError({ stage: "Refine search", msg: e.message });
+    } finally {
+      setRefineBusy(false);
+    }
+  }
+
+  async function undoRefineSearch() {
+    if (!runId || refineBusy || !refineInfo) return;
+    setRefineBusy(true); setError(null);
+    try {
+      await api.undoRefineSearch(runId);
+      const s = refineInfo.snap;
+      setTopic(s.topic); setReform(s.reform); setPapers(s.papers);
+      setApproved(s.approved); setNotes(s.notes);
+      setRefineInfo(null);
+    } catch (e) {
+      setError({ stage: "Refine search", msg: e.message });
+    } finally {
+      setRefineBusy(false);
     }
   }
 
@@ -1106,6 +1159,7 @@ export default function App() {
       setExtractions(r.extractions);
       setSynth(r.synthesis);
       setSideModules(r.side_modules);
+      if (r.themes) setThemes(r.themes);
       setSections(r.sections || {});
       setDone((d) => ({ ...d, write: Object.keys(r.sections || {}).length > 0 }));
       setAnalysisStale(false);
@@ -1667,6 +1721,7 @@ export default function App() {
                       onUpload={uploadPaperToSources}
                       onReanalyze={reanalyzeSources} onGenerate={runWrite}
                       hasReview={Object.keys(sections || {}).length > 0}
+                      themes={themes} onThemes={setThemes}
                     />
                   )}
                   {hypTab === "graph" && (
@@ -2098,6 +2153,8 @@ export default function App() {
               </div>
             )}
 
+            {stage !== "query" && <PromptBanner topic={topic} />}
+
             {error && (
               <div className="err" style={{ marginBottom: 16 }}>
                 <AlertTriangle size={18} style={{ flex: "0 0 18px", marginTop: 1 }} />
@@ -2181,6 +2238,8 @@ export default function App() {
                 model={model}
                 notes={notes}
                 onNote={(idx, text) => setNotes((n) => ({ ...n, [idx]: text }))}
+                onRefine={refineSearchList} onUndoRefine={undoRefineSearch}
+                refineBusy={refineBusy} refineInfo={refineInfo}
               />
             )}
 
@@ -2267,6 +2326,7 @@ export default function App() {
                       onUpload={uploadPaperToSources}
                       onReanalyze={reanalyzeSources} onGenerate={runWrite}
                       hasReview={Object.keys(sections || {}).length > 0}
+                      themes={themes} onThemes={setThemes}
                     />
                   )}
                   {tab === "critique" && <CritiqueView synth={synth} />}

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { api } from "../api/client.js";
 import { BarChart3, BookOpen, Lightbulb, Clock, ChevronDown } from "./icons.jsx";
 import WatchList, { WATCH_CHANGED } from "./WatchList.jsx";
+import { useImageAttach, AttachButton, ImageStrip, withTranscription, MAX_IMAGES } from "./ImageAttach.jsx";
 /**
  * The post-login dashboard home (architecture doc: claude/architecture-
  * dashboard-upgrade.md). Everything on this page reads real data already
@@ -49,7 +50,11 @@ export default function HomePage({
   const [asked, setAsked] = useState("");
   const [answer, setAnswer] = useState("");
   const [sources, setSources] = useState([]);
+  const [webUsed, setWebUsed] = useState(null);   // did the last answer include a live web search?
   const [askErr, setAskErr] = useState(null);
+  // Screenshots/photos for the main question and for follow-ups (never stored; sent with that one ask).
+  const attach = useImageAttach(setAskErr);
+  const fuAttach = useImageAttach(setAskErr);
   // Earlier turns of the conversation on screen ([{question, answer, sources}]).
   // The current turn lives in asked/answer/sources; a follow-up moves it here.
   const [thread, setThread] = useState([]);
@@ -104,12 +109,25 @@ export default function HomePage({
     if (!t || asking) return;
 
     if (scope === "review") {
-      onStartLiteReview(t);
+      if (!attach.images.length) { onStartLiteReview(t); return; }
+      // The review pipeline is text-only: transcribe the images, add that to the prompt.
+      setAsking(true); setAskErr(null);
+      try {
+        const r = await api.describeImages(attach.payload(), t);
+        const full = withTranscription(t, attach.images.length, r.text);
+        attach.clear();
+        onStartLiteReview(full);
+      } catch (err) {
+        setAskErr(err.message || "Couldn't read the attached image(s).");
+      } finally {
+        setAsking(false);
+      }
       return;
     }
 
     setThread([]);                      // the top box always starts a new conversation
-    await ask(t, []);
+    await ask(t, [], attach.payload());
+    // (cleared inside ask() on success)
   }
 
   async function submitFollowUp(e) {
@@ -118,17 +136,20 @@ export default function HomePage({
     if (!t || asking || !answer) return;
     const earlier = [...thread, { question: asked, answer, sources }];
     setThread(earlier); setFollowUp("");
-    await ask(t, earlier);
+    await ask(t, earlier, fuAttach.payload(), fuAttach);
   }
 
-  async function ask(t, earlier) {
+  async function ask(t, earlier, imgs = [], clearFrom = attach) {
     setAsking(true); setAskErr(null); setAnswer(""); setSources([]); setAsked(t);
     try {
       const res = await api.quickAsk(t, {
         scope: "projects", history: earlier.map((x) => ({ question: x.question, answer: x.answer })),
+        images: imgs.map(({ media_type, data }) => ({ media_type, data })),
       });
+      if (imgs.length) clearFrom.clear();
       setAnswer(res.answer || "");
       setSources(res.sources || []);
+      setWebUsed(typeof res.web_used === "boolean" ? res.web_used : null);
       setHistory((h) => [
         { id: `local-${Date.now()}`, scope: "projects", question: t, answer: res.answer || "",
           sources: res.sources || [], created_at: new Date().toISOString() },
@@ -241,21 +262,25 @@ export default function HomePage({
           )}
         </div>
 
-        <div className="hp-ask-row">
+        <div className="hp-ask-row" {...attach.dropProps}>
           <input
             value={q} onChange={(e) => setQ(e.target.value)} aria-label="Your question"
+            onPaste={attach.onPaste}
             placeholder={scope === "projects"
               ? "What do you want to know?"
               : "What should the review look into?"}
           />
+          <AttachButton attach={attach} disabled={asking} />
           <button type="submit" disabled={asking}>
             {scope === "review" ? "Run review" : asking ? "Asking…" : "Ask"} <span aria-hidden="true">→</span>
           </button>
         </div>
+        <ImageStrip attach={attach} />
         <div className="hp-ask-note">
           {scope === "projects"
             ? "Searches your projects, notes and runs, plus a quick web lookup. One short answer, not a cited survey."
             : "Starts a real Literature Review in Lite mode: fewer papers and faster, still fully cited."}
+          {" "}Attach up to {MAX_IMAGES} images with 📎, paste, or drag and drop.
         </div>
 
         {askErr && <div className="hp-err" role="alert">{askErr}</div>}
@@ -275,6 +300,12 @@ export default function HomePage({
             ) : (
               <>
                 <div className="hp-answer-a">{renderLiteMarkdown(answer)}</div>
+                {webUsed !== null && (
+                  <div className="hp-muted" style={{ fontSize: 11.5, marginTop: 6 }}
+                    title="'Ask my projects' also runs a brief live web search. This shows whether it returned anything for this answer.">
+                    {webUsed ? "🌐 Live web search used for this answer" : "🌐 No live web results were used for this answer"}
+                  </div>
+                )}
                 {sources.length > 0 && (
                   <div className="hp-chips">
                     <span className="hp-muted" style={{ fontSize: 11.5 }}>Found in</span>
@@ -298,14 +329,18 @@ export default function HomePage({
       {/* Follow-up: its own form (a form cannot sit inside the one above), shown
           once there is an answer to follow up on. */}
       {answer && !asking && scope === "projects" && (
-        <form onSubmit={submitFollowUp} className="hp-follow">
+        <form onSubmit={submitFollowUp} className="hp-follow" {...fuAttach.dropProps}>
           <input value={followUp} onChange={(e) => setFollowUp(e.target.value)} aria-label="Ask a follow-up question"
-            placeholder="Ask a follow-up…" autoComplete="off" />
+            onPaste={fuAttach.onPaste} placeholder="Ask a follow-up…" autoComplete="off" />
+          <AttachButton attach={fuAttach} disabled={asking} />
           <button type="submit" disabled={!followUp.trim()}>Send <span aria-hidden="true">→</span></button>
           <button type="button" className="hp-ghost" onClick={() => { setThread([]); setAnswer(""); setAsked(""); setSources([]); setQ(""); setFollowUp(""); }}>
             New question
           </button>
         </form>
+      )}
+      {answer && !asking && scope === "projects" && fuAttach.images.length > 0 && (
+        <div className="hp-follow-imgs"><ImageStrip attach={fuAttach} /></div>
       )}
 
       <div className="hp-grid">
